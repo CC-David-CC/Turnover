@@ -122,16 +122,30 @@ export function mount(host) {
     for (const row of outbox.filter(x=>!report||x.assignment===report.id)) {
       content.append(block(element('h2','Queued on this phone'),element('p',row.destination+' · '+row.room),
         element('p','Your original stays here until the server confirms receipt.'),
-        button('Retry photo',()=>send(row),true)));
+        button('Retry photo',()=>send(row,true),true)));
     }
   }
 
-  async function send(row) {
+  async function send(row,checkReceipt=false) {
     if(row.subject!==subject)throw Error('Sign in as the assigned worker.');
     message('Submitting photo…');
     try {
-      const data=(await dataURL(row.blob)).split(',')[1];
-      await request('change',{assignment:row.assignment,requestId:row.id,expected:row.expected,command:row.command,data});
+      // A disconnected phone may have missed an acknowledgement for an accepted original.
+      let accepted;
+      if(checkReceipt) {
+        const latest=await request('open',{assignment:row.assignment});
+        accepted=latest.photos.find(p=>p.id===row.id);
+        if(accepted) {
+          const digest=await crypto.subtle.digest('SHA-256',await row.blob.arrayBuffer());
+          const hex=Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
+          if(accepted.digest!==hex||accepted.item!==row.command.item||accepted.kind!==row.command.kind)
+            throw Error('Original photo does not match its receipt.');
+        }
+      }
+      if(!accepted) {
+        const data=(await dataURL(row.blob)).split(',')[1];
+        await request('change',{assignment:row.assignment,requestId:row.id,expected:row.expected,command:row.command,data});
+      }
     } catch(err) {
       message('Queued on this phone. '+(err.status===409?'The report changed. Refresh and review this item before retrying.':'Retry when connected.'),true);
       outbox=await pending(subject);if(report)renderReport();else renderList();
@@ -139,7 +153,7 @@ export function mount(host) {
         const reconcile=button('Retry against latest report',async()=>{
           await open(row.assignment);
           if(!['draft','returned'].includes(report.stage))throw Error('This report is under review. The photo is still on this phone.');
-          await send({...row,expected:report.revision});
+          await send({...row,expected:report.revision},true);
         });content.append(reconcile);
       }
       return;
