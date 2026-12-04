@@ -1,0 +1,15 @@
+.turnover.window-content{display:flex;flex-direction:column;overflow:hidden;background:#f4f6f4;color:#192c29;font:15px/1.45 system-ui,sans-serif;box-sizing:border-box;min-width:0;min-height:0}
+.turnover *{box-sizing:border-box}.turnover .turn-scroll{overflow:auto;overscroll-behavior:contain;height:100%;padding:clamp(10px,3vw,30px)}
+.turnover .turn-page{max-width:850px;margin:0 auto;display:grid;gap:12px}.turnover h1,.turnover h2,.turnover h3,.turnover p{margin:0;overflow-wrap:anywhere}
+.turnover h1{font-size:clamp(22px,3vw,30px);line-height:1.2}.turnover h2{font-size:18px}.turnover h3{font-size:16px}
+.turnover .turn-block,.turnover .turn-item{display:grid;align-content:start;gap:9px;background:white;border:1px solid #ccd8d3;border-radius:8px;padding:clamp(12px,2vw,20px)}
+.turnover .turn-heading,.turnover .turn-controls{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.turnover .turn-heading{justify-content:space-between}
+.turnover button,.turnover select,.turnover input:not([type=checkbox]),.turnover textarea{font:inherit;max-width:100%;min-height:44px;border:1px solid #91a69d;border-radius:5px;background:white;color:inherit;padding:7px 11px}
+.turnover button{cursor:pointer}.turnover button:disabled{opacity:.55;cursor:default}.turnover .turn-primary{background:#185646;color:white;border-color:#185646;font-weight:650}
+.turnover button:focus-visible,.turnover input:focus-visible,.turnover select:focus-visible,.turnover textarea:focus-visible{outline:3px solid #397fc1;outline-offset:2px}
+.turnover button[data-selected=true]{background:#d4eae1;border-color:#185646}.turnover label{display:grid;gap:4px;font-weight:600}.turnover textarea{resize:vertical;min-height:64px;width:100%}
+.turnover .turn-label{font-size:13px;color:#425b53}.turnover .turn-status{color:#174a3b;font-weight:650;overflow-wrap:anywhere}.turnover .turn-status:empty{display:none}
+.turnover .turn-status[role=alert],.turnover .turn-return{color:#8b3621}.turnover .turn-camera{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.turnover img.turn-photo{max-width:100%;max-height:58vh;object-fit:contain;justify-self:start;background:#eef1ef}
+.turnover .turn-check{display:flex;align-items:center;min-height:44px}.turnover .turn-check input{width:20px;height:20px}
+@media(max-width:500px){.turnover .turn-scroll{padding:8px}.turnover .turn-page{gap:8px}.turnover .turn-block,.turnover .turn-item{padding:11px}.turnover .turn-controls{gap:5px}}

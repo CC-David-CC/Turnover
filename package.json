@@ -1,0 +1,9 @@
+{
+  "name": "webos-turnover",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "pdfmake": "0.2.23"
+  }
+}

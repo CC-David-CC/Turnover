@@ -1,0 +1,198 @@
+BEGIN;
+CREATE SCHEMA webos_turnover;
+REVOKE ALL ON SCHEMA webos_turnover FROM PUBLIC;
+ALTER DEFAULT PRIVILEGES IN SCHEMA webos_turnover REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+
+CREATE TABLE webos_turnover.report (
+    assignment uuid PRIMARY KEY, manager text NOT NULL, business uuid NOT NULL, worker text NOT NULL,
+    visit_context jsonb NOT NULL, unit_context jsonb NOT NULL,
+    stage text NOT NULL DEFAULT 'draft' CHECK(stage IN ('draft','review','returned','approved')),
+    revision integer NOT NULL DEFAULT 1
+);
+CREATE TABLE webos_turnover.item (
+    assignment uuid REFERENCES webos_turnover.report, id uuid NOT NULL, room text NOT NULL,
+    note text NOT NULL, completion text NOT NULL DEFAULT '', closed boolean NOT NULL DEFAULT false,
+    recorded_by text NOT NULL, recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (assignment,id)
+);
+CREATE TABLE webos_turnover.photo (
+    assignment uuid NOT NULL, item uuid NOT NULL, id uuid NOT NULL, kind text NOT NULL CHECK(kind IN ('before','after')),
+    digest text NOT NULL REFERENCES webos_files.content, mime text NOT NULL,
+    recorded_by text NOT NULL, recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (assignment,id), FOREIGN KEY (assignment,item) REFERENCES webos_turnover.item
+);
+CREATE TABLE webos_turnover.change_log (
+    assignment uuid REFERENCES webos_turnover.report, id uuid NOT NULL, fingerprint bytea NOT NULL,
+    revision integer NOT NULL, action text NOT NULL, item uuid, note text NOT NULL DEFAULT '',
+    actor text NOT NULL, recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (assignment,id), UNIQUE(assignment,revision)
+);
+
+-- Active worker visibility comes from Field Service, including its grant, schedule and expiry checks.
+CREATE FUNCTION webos_turnover.visible() RETURNS TABLE(assignment uuid,role text)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    WITH viewer AS MATERIALIZED (SELECT webos_teams.actor('read') who),
+    visits AS MATERIALIZED (SELECT (v->>'assignment')::uuid id FROM jsonb_array_elements(webos_field_service.my_visits()) v)
+    SELECT r.assignment,'worker'::text FROM webos_turnover.report r JOIN visits v ON v.id=r.assignment
+    JOIN webos_field_service.visit_assignment a ON a.id=r.assignment AND a.revoked_at IS NULL AND a.expires_at>clock_timestamp()
+    JOIN viewer ON viewer.who=r.worker AND viewer.who=a.worker
+    UNION ALL
+    SELECT r.assignment,'manager'::text FROM webos_turnover.report r JOIN viewer ON viewer.who=r.manager
+    JOIN webos_teams.member m ON (m.business,m.subject,m.role)=(r.business,r.manager,'manager');
+$$;
+
+CREATE FUNCTION webos_turnover.list_reports() RETURNS SETOF jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object('id',r.assignment,'role',v.role,'visit',r.visit_context,'unit',r.unit_context,
+        'stage',r.stage,'revision',r.revision) FROM webos_turnover.visible() v
+    JOIN webos_turnover.report r USING(assignment) ORDER BY r.visit_context->>'date',r.assignment;
+$$;
+
+-- Manager choices contain only the signed manager's own active catalog visits.
+CREATE FUNCTION webos_turnover.assignments() RETURNS SETOF jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+    WITH viewer AS MATERIALIZED (SELECT webos_teams.actor('read') who)
+    SELECT jsonb_build_object('id',a.id,'business',a.business,'worker',a.worker,'project',e.id,
+        'revision',e.id::text||'.'||e.ordinal,'branch',t.branch,'job',t.job,'visit',t.visit,'title',v.title,'date',v.scheduled)
+    FROM viewer JOIN webos_field_service.visit_target t ON t.owner_subject=viewer.who
+    JOIN webos_field_service.visit_assignment a ON a.target=t.id
+    JOIN webos_teams.member m ON (m.business,m.subject,m.role)=(a.business,viewer.who,'manager')
+    JOIN webos_field_service.active_project e ON (e.subject,e.id)=(viewer.who,t.item) AND e.catalog
+    CROSS JOIN LATERAL webos_field_service.saved_visits(webos_field_service.read_fields(e.subject,e.id,e.ordinal)) v
+    WHERE (v.branch,v.job,v.visit)=(t.branch,t.job,t.visit) AND v.ready AND v.schedule_digest=a.schedule_digest
+        AND a.revoked_at IS NULL AND a.expires_at>clock_timestamp()
+        AND webos_files.app_available_to('field-service',viewer.who)
+    ORDER BY v.scheduled,v.title,a.id;
+$$;
+
+CREATE FUNCTION webos_turnover.units(portfolio uuid,expected text) RETURNS SETOF jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    WITH source AS MATERIALIZED (
+        SELECT convert_from(f.body,'UTF8')::jsonb doc,f.revision FROM webos_property.open_project(portfolio,expected) f
+    ), books AS (
+        SELECT 'main' key,doc AS book,revision FROM source WHERE doc->>'format'='property-management-backup'
+        UNION ALL SELECT b->>'id',b->'backup',revision FROM source CROSS JOIN LATERAL jsonb_array_elements(doc->'books') b
+        WHERE doc->>'format'='property-management-portfolio'
+    )
+    SELECT jsonb_build_object('portfolio',portfolio,'revision',revision,'book',key,'property',p->>'id',
+        'propertyName',p->>'name','unit',u->>'id','unitName',u->>'name')
+    FROM books CROSS JOIN LATERAL jsonb_array_elements(book#>'{collections,properties}') p
+    CROSS JOIN LATERAL jsonb_array_elements(book#>'{collections,units}') u
+    WHERE u->>'propertyId'=p->>'id' ORDER BY p->>'name',u->>'name';
+$$;
+CREATE FUNCTION webos_turnover.bind(visit_id uuid,portfolio uuid,expected text,book_id text,unit_id text) RETURNS uuid
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE actor text:=webos_teams.actor('replace'); v jsonb; u jsonb;
+BEGIN
+    SELECT a INTO v FROM webos_turnover.assignments() a WHERE a->>'id'=visit_id::text;
+    IF v IS NULL OR v->>'worker'=actor THEN RAISE EXCEPTION 'Current assignment to another worker required' USING ERRCODE='42501'; END IF;
+    PERFORM webos_teams.manager((v->>'business')::uuid);
+    SELECT x INTO STRICT u FROM webos_turnover.units(portfolio,expected) x WHERE x->>'book'=book_id AND x->>'unit'=unit_id;
+    INSERT INTO webos_turnover.report(assignment,manager,business,worker,visit_context,unit_context)
+    VALUES(visit_id,actor,(v->>'business')::uuid,v->>'worker',v-ARRAY['worker','business','id'],u)
+    ON CONFLICT(assignment) DO NOTHING;
+    IF NOT EXISTS(SELECT FROM webos_turnover.report r WHERE r.assignment=visit_id AND r.manager=actor AND r.unit_context=u) THEN
+        RAISE EXCEPTION 'Visit already bound to another unit' USING ERRCODE='WF409';
+    END IF;
+    RETURN visit_id;
+EXCEPTION WHEN no_data_found OR too_many_rows THEN RAISE EXCEPTION 'Select a current unit' USING ERRCODE='WF409';
+END;
+$$;
+
+CREATE FUNCTION webos_turnover.open_report(target uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE output jsonb;
+BEGIN
+    SELECT summary||jsonb_build_object(
+      'items',coalesce((SELECT jsonb_agg(jsonb_build_object('id',i.id,'room',i.room,'note',i.note,'closed',i.closed,
+        'completion',i.completion,'by',a.username,'at',i.recorded_at) ORDER BY i.recorded_at,i.id)
+        FROM webos_turnover.item i JOIN webos_identity.account a ON a.subject=i.recorded_by WHERE i.assignment=target),'[]'::jsonb),
+      'photos',coalesce((SELECT jsonb_agg(jsonb_build_object('id',p.id,'item',p.item,'kind',p.kind,'digest',p.digest,
+        'mime',p.mime,'by',a.username,'at',p.recorded_at) ORDER BY p.recorded_at,p.id)
+        FROM webos_turnover.photo p JOIN webos_identity.account a ON a.subject=p.recorded_by WHERE p.assignment=target),'[]'::jsonb),
+      'history',coalesce((SELECT jsonb_agg(jsonb_build_object('action',l.action,'item',l.item,'note',l.note,
+        'by',a.username,'at',l.recorded_at) ORDER BY l.revision)
+        FROM webos_turnover.change_log l JOIN webos_identity.account a ON a.subject=l.actor
+        WHERE l.assignment=target AND l.action IN ('submit','return','approve')),'[]'::jsonb))
+      INTO output FROM webos_turnover.list_reports() summary WHERE summary->>'id'=target::text;
+    IF output IS NULL THEN RAISE EXCEPTION 'Turnover unavailable' USING ERRCODE='42501'; END IF;
+    RETURN output;
+END;
+$$;
+CREATE FUNCTION webos_turnover.photo_bytes(target uuid,photo_id uuid) RETURNS TABLE(mime text,bytes bytea)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    IF NOT EXISTS(SELECT FROM webos_turnover.visible() v WHERE v.assignment=target) THEN
+        RAISE EXCEPTION 'Turnover unavailable' USING ERRCODE='42501';
+    END IF;
+    RETURN QUERY SELECT p.mime,c.bytes FROM webos_turnover.photo p JOIN webos_files.content c USING(digest)
+        WHERE p.assignment=target AND p.id=photo_id;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Photo unavailable' USING ERRCODE='WF404'; END IF;
+END;
+$$;
+
+CREATE FUNCTION webos_turnover.change(target uuid,request_id uuid,expected integer,cmd jsonb,picture bytea) RETURNS integer
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.actor('replace'); caller_role text; report webos_turnover.report;
+    previous webos_turnover.change_log; action text:=cmd->>'action'; item_id uuid:=(cmd->>'item')::uuid;
+    blob_hash bytea:=sha256(picture); signature bytea:=sha256(convert_to(cmd::text||'/'||coalesce(encode(blob_hash,'hex'),''),'UTF8'));
+BEGIN
+    SELECT v.role INTO caller_role FROM webos_turnover.visible() v WHERE v.assignment=target;
+    IF caller_role IS NULL THEN RAISE EXCEPTION 'Turnover unavailable' USING ERRCODE='42501'; END IF;
+    SELECT r.* INTO STRICT report FROM webos_turnover.report r WHERE r.assignment=target FOR UPDATE;
+    SELECT l.* INTO previous FROM webos_turnover.change_log l WHERE l.assignment=target AND l.id=request_id;
+    IF FOUND THEN
+        IF previous.actor<>who OR previous.fingerprint<>signature THEN RAISE EXCEPTION 'Request ID already used' USING ERRCODE='WF409'; END IF;
+        RETURN previous.revision;
+    END IF;
+    IF expected<>report.revision THEN RAISE EXCEPTION 'Refresh this turnover' USING ERRCODE='WF409'; END IF;
+    IF caller_role='worker' AND report.stage IN ('draft','returned') THEN
+        CASE action
+        WHEN 'issue' THEN
+            INSERT INTO webos_turnover.item(assignment,id,room,note,recorded_by) VALUES(target,item_id,cmd->>'room',cmd->>'note',who);
+        WHEN 'photo' THEN
+            IF picture IS NULL OR octet_length(picture) NOT BETWEEN 1 AND 16777216 THEN
+                RAISE EXCEPTION 'Photo is too large' USING ERRCODE='22023';
+            END IF;
+            IF cmd ? 'room' THEN
+                INSERT INTO webos_turnover.item(assignment,id,room,note,recorded_by) VALUES(target,item_id,cmd->>'room',cmd->>'note',who);
+            END IF;
+            INSERT INTO webos_files.content(bytes) VALUES(picture) ON CONFLICT(digest) DO NOTHING;
+            INSERT INTO webos_turnover.photo(assignment,item,id,kind,digest,mime,recorded_by)
+            VALUES(target,item_id,request_id,cmd->>'kind',encode(blob_hash,'hex'),cmd->>'mime',who);
+        WHEN 'edit' THEN
+            UPDATE webos_turnover.item SET room=cmd->>'room',note=cmd->>'note',completion=cmd->>'completion',closed=(cmd->>'closed')::boolean
+            WHERE assignment=target AND id=item_id;
+            IF NOT FOUND THEN RAISE EXCEPTION 'Item unavailable' USING ERRCODE='WF409'; END IF;
+        WHEN 'submit' THEN
+            IF NOT EXISTS(SELECT FROM webos_turnover.photo WHERE assignment=target) THEN
+                RAISE EXCEPTION 'Add photographic evidence first' USING ERRCODE='WF409';
+            END IF;
+            IF report.stage='returned' AND NOT EXISTS(
+                SELECT FROM webos_turnover.change_log l JOIN webos_turnover.change_log correction
+                    ON correction.assignment=l.assignment AND correction.item=l.item AND correction.revision>l.revision
+                    AND correction.action IN ('edit','photo')
+                WHERE l.assignment=target AND l.action='return' AND l.revision=(SELECT max(revision) FROM webos_turnover.change_log WHERE assignment=target AND action='return')
+            ) THEN RAISE EXCEPTION 'Update the returned item first' USING ERRCODE='WF409'; END IF;
+            UPDATE webos_turnover.report SET stage='review' WHERE assignment=target;
+        ELSE RAISE EXCEPTION 'Worker action unavailable' USING ERRCODE='42501';
+        END CASE;
+    ELSIF caller_role='manager' AND report.stage='review' AND action IN ('return','approve') THEN
+        IF action='return' AND NOT EXISTS(SELECT FROM webos_turnover.item WHERE assignment=target AND id=item_id) THEN
+            RAISE EXCEPTION 'Select a submitted item' USING ERRCODE='WF409';
+        END IF;
+        UPDATE webos_turnover.report SET stage=CASE WHEN action='return' THEN 'returned' ELSE 'approved' END WHERE assignment=target;
+    ELSE RAISE EXCEPTION 'Action unavailable at this stage' USING ERRCODE='WF409';
+    END IF;
+    UPDATE webos_turnover.report SET revision=revision+1 WHERE assignment=target RETURNING revision INTO expected;
+    INSERT INTO webos_turnover.change_log(assignment,id,fingerprint,revision,action,item,note,actor)
+    VALUES(target,request_id,signature,expected,action,item_id,CASE WHEN action='return' THEN cmd->>'reason' ELSE '' END,who);
+    RETURN expected;
+END;
+$$;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA webos_turnover FROM PUBLIC;
+GRANT USAGE ON SCHEMA webos_turnover TO :"files_role";
+GRANT EXECUTE ON FUNCTION webos_turnover.list_reports(),webos_turnover.assignments(),webos_turnover.units(uuid,text),
+    webos_turnover.bind(uuid,uuid,text,text,text),webos_turnover.open_report(uuid),
+    webos_turnover.photo_bytes(uuid,uuid),webos_turnover.change(uuid,uuid,integer,jsonb,bytea) TO :"files_role";
+COMMIT;
