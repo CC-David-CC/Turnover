@@ -172,7 +172,7 @@ BEGIN
                 SELECT FROM webos_turnover.change_log l JOIN webos_turnover.change_log correction
                     ON correction.assignment=l.assignment AND correction.item=l.item AND correction.revision>l.revision
                     AND correction.action IN ('edit','photo')
-                WHERE l.assignment=target AND l.action='return' AND l.revision=(SELECT max(revision) FROM webos_turnover.change_log WHERE assignment=target AND action='return')
+                WHERE l.assignment=target AND l.action='return' AND l.revision=(SELECT max(ret.revision) FROM webos_turnover.change_log ret WHERE ret.assignment=target AND ret.action='return')
             ) THEN RAISE EXCEPTION 'Update the returned item first' USING ERRCODE='WF409'; END IF;
             UPDATE webos_turnover.report SET stage='review' WHERE assignment=target;
         ELSE RAISE EXCEPTION 'Worker action unavailable' USING ERRCODE='42501';
