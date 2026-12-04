@@ -38,6 +38,15 @@ export async function pdf(report,readPhoto) {
     {text:'Approved by '+approval.by+' · '+time(approval.at),margin:[0,5,0,5]},
     {text:report.items.length+' items · '+open.length+' open',bold:true,margin:[0,0,0,9]},
   ];
+  const leasing=report.leasing;
+  if(leasing){
+    const holds=leasing.holds.filter(h=>!h.clearedAt);
+    const disposition=leasing.release?'Released by '+leasing.release.by+' · '+time(leasing.release.at):
+      holds.length?'Release on hold':'Awaiting leasing decision';
+    content.push({text:'Leasing status',bold:true},disposition);
+    for(const h of holds)content.push(h.room+' · '+h.reason);
+    for(const h of leasing.holds.filter(h=>h.clearedAt))content.push('Cleared · '+h.room+' · '+h.resolution);
+  }
   if (open.length) content.push({text:'Open issues',bold:true}, {ul:open.map(it=>it.room+' — '+(it.note||'Condition recorded')),margin:[0,2,0,8]});
   const rooms = new Map();
   for (const item of report.items) {
@@ -50,6 +59,10 @@ export async function pdf(report,readPhoto) {
       content.push({text:(item.closed?'Complete':'Open')+' · '+(item.note||'Condition recorded'),bold:true,margin:[0,5,0,2]},
         {text:'Recorded by '+item.by+' · '+time(item.at),fontSize:9,color:'#414e50'});
       if (item.completion) content.push({text:'Completion note — '+item.completion,margin:[0,4,0,3]});
+      for(const v of (report.revisits||[]).filter(v=>v.item===item.id&&v.completedAt)){
+        content.push({text:'Contractor revisit · '+v.date+' · '+v.completedBy+' · '+time(v.completedAt),fontSize:10},
+          {text:'Field Service revision '+v.acceptedRevision,fontSize:9});
+      }
       const pictures = report.photos.filter(p=>p.item===item.id).sort((a,b)=>(a.kind==='after')-(b.kind==='after'));
       for (let i=0;i<pictures.length;i+=2) {
         const columns = [];

@@ -1,0 +1,277 @@
+BEGIN;
+
+CREATE TABLE webos_turnover.revisit (
+    visit uuid PRIMARY KEY,
+    assignment uuid NOT NULL, item uuid NOT NULL,
+    requested_revision integer NOT NULL, scheduled text NOT NULL, instruction text NOT NULL,
+    contractor text NOT NULL REFERENCES webos_identity.subject, contractor_name text NOT NULL,
+    issued_by text NOT NULL REFERENCES webos_identity.subject, issued_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    cancelled_at timestamptz, cancellation text, cancelled_by text REFERENCES webos_identity.subject,
+    CHECK ((cancelled_at IS NULL)=(cancellation IS NULL) AND (cancelled_at IS NULL)=(cancelled_by IS NULL)),
+    FOREIGN KEY(assignment,item) REFERENCES webos_turnover.item,
+    FOREIGN KEY(assignment,requested_revision) REFERENCES webos_turnover.change_log(assignment,revision)
+);
+CREATE UNIQUE INDEX turnover_current_revisit ON webos_turnover.revisit(assignment,requested_revision) WHERE cancelled_at IS NULL;
+CREATE TABLE webos_turnover.revisit_completion (
+    visit uuid PRIMARY KEY REFERENCES webos_turnover.revisit,
+    accepted bigint NOT NULL UNIQUE REFERENCES webos_exchange.file_revision,
+    note text NOT NULL, signer text NOT NULL REFERENCES webos_identity.subject, signer_name text NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT statement_timestamp()
+);
+CREATE TABLE webos_turnover.leasing_reviewer (
+    assignment uuid REFERENCES webos_turnover.report, person text REFERENCES webos_identity.subject,
+    given_at timestamptz NOT NULL DEFAULT statement_timestamp(), given_by text NOT NULL REFERENCES webos_identity.subject,
+    review_appointment_since timestamptz, ended_at timestamptz, PRIMARY KEY(assignment,person,given_at)
+);
+CREATE UNIQUE INDEX turnover_current_leasing_reviewer ON webos_turnover.leasing_reviewer(assignment,person) WHERE ended_at IS NULL;
+CREATE TABLE webos_turnover.leasing_hold (
+    assignment uuid NOT NULL, item uuid NOT NULL, since timestamptz NOT NULL DEFAULT statement_timestamp(),
+    reason text NOT NULL, raised_by text NOT NULL REFERENCES webos_identity.subject,
+    cleared_at timestamptz, resolution text, cleared_by text REFERENCES webos_identity.subject,
+    PRIMARY KEY(assignment,item,since), FOREIGN KEY(assignment,item) REFERENCES webos_turnover.item,
+    CHECK ((cleared_at IS NULL)=(resolution IS NULL) AND (cleared_at IS NULL)=(cleared_by IS NULL))
+);
+CREATE UNIQUE INDEX turnover_current_leasing_hold ON webos_turnover.leasing_hold(assignment,item) WHERE cleared_at IS NULL;
+CREATE TABLE webos_turnover.leasing_release (
+    assignment uuid PRIMARY KEY REFERENCES webos_turnover.report,
+    actor text NOT NULL REFERENCES webos_identity.subject, actor_name text NOT NULL,
+    released_at timestamptz NOT NULL DEFAULT statement_timestamp()
+);
+
+-- A company's review appointment is a prerequisite for a leasing assignment.
+-- Earlier team workspaces have only membership and a job-specific appointment.
+CREATE FUNCTION webos_turnover.eligible_reviewers(b uuid) RETURNS TABLE(person text,name text,appointment_since timestamptz)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT a.subject,a.username,p.since FROM webos_business.appointment p JOIN webos_identity.account a ON a.subject=p.person
+    WHERE (p.business,p.scope,p.duty)=(b,b,'review') AND p.until_at IS NULL AND NOT a.disabled
+    UNION ALL
+    SELECT a.subject,a.username,NULL::timestamptz FROM webos_teams.member m JOIN webos_identity.account a ON a.subject=m.subject
+    WHERE m.business=b AND NOT a.disabled AND NOT EXISTS(SELECT FROM webos_business.workspace WHERE business=b)
+$$;
+
+CREATE FUNCTION webos_turnover.end_legacy_leasing() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    UPDATE webos_turnover.leasing_reviewer g SET ended_at=statement_timestamp()
+    FROM webos_turnover.report r WHERE r.business=OLD.business AND (g.assignment,g.person)=(r.assignment,OLD.subject)
+        AND g.ended_at IS NULL AND g.review_appointment_since IS NULL;
+    RETURN OLD;
+END $$;
+CREATE TRIGGER end_legacy_leasing AFTER DELETE ON webos_teams.member FOR EACH ROW EXECUTE FUNCTION webos_turnover.end_legacy_leasing();
+
+CREATE FUNCTION webos_turnover.leasing_view(target uuid) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object(
+        'holds',coalesce((SELECT jsonb_agg(jsonb_build_object('item',h.item,'room',i.room,'issue',i.note,'reason',h.reason,
+            'since',h.since,'clearedAt',h.cleared_at,'resolution',h.resolution) ORDER BY h.since,h.item)
+            FROM webos_turnover.leasing_hold h JOIN webos_turnover.item i ON (i.assignment,i.id)=(h.assignment,h.item)
+            WHERE h.assignment=target),'[]'::jsonb),
+        'release',(SELECT jsonb_build_object('by',r.actor_name,'at',r.released_at) FROM webos_turnover.leasing_release r WHERE r.assignment=target))
+$$;
+
+CREATE FUNCTION webos_turnover.revisits_view(target uuid,for_person text DEFAULT NULL) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(jsonb_agg(jsonb_build_object('visit',v.visit,'item',v.item,'room',i.room,'issue',i.note,
+        'date',v.scheduled,'cancelledAt',v.cancelled_at,'cancellation',v.cancellation,'instruction',v.instruction,'contractor',v.contractor_name,
+        'completion',c.note,'completedAt',c.recorded_at,'completedBy',c.signer_name,
+        'acceptedRevision',f.item::text||'.'||f.ordinal::text) ORDER BY v.requested_revision),'[]'::jsonb)
+    FROM webos_turnover.revisit v JOIN webos_turnover.item i ON (i.assignment,i.id)=(v.assignment,v.item)
+    LEFT JOIN webos_turnover.revisit_completion c USING(visit)
+    LEFT JOIN webos_exchange.file_revision f ON f.revision=c.accepted
+    WHERE v.assignment=target AND (for_person IS NULL OR v.contractor=for_person)
+$$;
+
+ALTER FUNCTION webos_turnover.open_report(uuid) RENAME TO inspection_report;
+REVOKE EXECUTE ON FUNCTION webos_turnover.inspection_report(uuid) FROM :"files_role";
+CREATE FUNCTION webos_turnover.open_report(target uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE detail jsonb:=webos_turnover.inspection_report(target); manager_panel jsonb:='{}'; b uuid;
+BEGIN
+    IF detail->>'role'='manager' THEN
+        SELECT business INTO b FROM webos_turnover.report WHERE assignment=target;
+        manager_panel:=jsonb_build_object('reviewers',coalesce((SELECT jsonb_agg(jsonb_build_object('name',u.name,
+            'assigned',EXISTS(SELECT FROM webos_turnover.leasing_reviewer g WHERE (g.assignment,g.person)=(target,u.person)
+                    AND g.ended_at IS NULL AND g.review_appointment_since IS NOT DISTINCT FROM u.appointment_since)) ORDER BY u.name)
+            FROM webos_turnover.eligible_reviewers(b) u),'[]'::jsonb),'leasing',webos_turnover.leasing_view(target));
+    END IF;
+    RETURN detail||manager_panel||jsonb_build_object('revisits',webos_turnover.revisits_view(target));
+END $$;
+
+ALTER FUNCTION webos_turnover.assignments() RENAME TO field_assignments;
+REVOKE EXECUTE ON FUNCTION webos_turnover.field_assignments() FROM :"files_role";
+CREATE OR REPLACE FUNCTION webos_turnover.field_assignments() RETURNS SETOF jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+    WITH viewer AS MATERIALIZED (SELECT webos_teams.actor('read') who)
+    SELECT jsonb_build_object('id',a.id,'business',a.business,'worker',a.worker,'project',e.id,
+        'revision',e.id::text||'.'||e.ordinal,'branch',t.branch,'job',t.job,'visit',t.visit,'title',v.title,'date',v.scheduled,'start',v.started,'workerName',worker.username)
+    FROM viewer JOIN webos_field_service.visit_target t ON t.owner_subject=viewer.who
+    JOIN webos_field_service.visit_assignment a ON a.target=t.id
+    JOIN webos_identity.account worker ON worker.subject=a.worker AND NOT worker.disabled
+    JOIN webos_teams.member m ON (m.business,m.subject,m.role)=(a.business,viewer.who,'manager')
+    JOIN webos_field_service.active_project e ON (e.subject,e.id)=(viewer.who,t.item) AND e.catalog
+    CROSS JOIN LATERAL webos_field_service.saved_visits(webos_field_service.read_fields(e.subject,e.id,e.ordinal)) v
+    WHERE (v.branch,v.job,v.visit)=(t.branch,t.job,t.visit) AND v.ready AND v.schedule_digest=a.schedule_digest
+        AND a.revoked_at IS NULL AND a.expires_at>clock_timestamp()
+        AND webos_files.app_available_to('field-service',viewer.who)
+    ORDER BY v.scheduled,v.title,a.id;
+$$;
+
+CREATE FUNCTION webos_turnover.assignments() RETURNS SETOF jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT a FROM webos_turnover.field_assignments() a
+    WHERE NOT EXISTS(SELECT FROM webos_turnover.revisit v WHERE v.visit=(a->>'id')::uuid)
+$$;
+
+ALTER FUNCTION webos_turnover.bind(uuid,uuid,text,text,text) RENAME TO bind_inspection;
+REVOKE EXECUTE ON FUNCTION webos_turnover.bind_inspection(uuid,uuid,text,text,text) FROM :"files_role";
+CREATE FUNCTION webos_turnover.bind(visit_id uuid,portfolio uuid,expected text,book_id text,unit_id text) RETURNS uuid
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock(4857,hashtext(visit_id::text));
+    IF EXISTS(SELECT FROM webos_turnover.revisit v WHERE v.visit=visit_id) THEN
+        RAISE EXCEPTION 'Choose an available inspection visit.' USING ERRCODE='42501'; END IF;
+    RETURN webos_turnover.bind_inspection(visit_id,portfolio,expected,book_id,unit_id);
+END $$;
+
+CREATE FUNCTION webos_turnover.revisit_options(target uuid) RETURNS SETOF jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT choice||jsonb_build_object('username',choice->>'workerName') FROM webos_turnover.assignments() choice
+    JOIN webos_turnover.report r ON (r.assignment,r.manager)=(target,webos_teams.actor('read'))
+    WHERE r.stage='returned' AND choice->>'business'=r.business::text
+        AND (choice->>'project',choice->>'branch',choice->>'job')=
+            (r.visit_context->>'project',r.visit_context->>'branch',r.visit_context->>'job')
+        AND choice->>'visit'<>r.visit_context->>'visit' AND choice->>'worker'<>r.worker
+        AND NOT EXISTS(SELECT FROM webos_turnover.revisit v WHERE v.visit=(choice->>'id')::uuid)
+        AND NOT EXISTS(SELECT FROM webos_turnover.report existing WHERE existing.assignment=(choice->>'id')::uuid)
+$$;
+
+-- Specialist views project only information needed for the assigned unit or correction.
+CREATE FUNCTION webos_turnover.handoffs() RETURNS SETOF jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    WITH actor AS MATERIALIZED (SELECT webos_teams.actor('read') who),
+      mine AS MATERIALIZED (SELECT v FROM jsonb_array_elements(webos_field_service.my_visits()) v)
+    SELECT jsonb_build_object('role','contractor','id',r.assignment,'unit',r.unit_context,'title',r.visit_context->>'title',
+        'revision',r.revision,'visit',v.visit,'fieldRevision',coalesce(mine.v->>'acceptedRevision',mine.v->>'revision'),'detail',d.val)
+    FROM mine JOIN webos_turnover.revisit v ON v.visit=(mine.v->>'assignment')::uuid
+    JOIN webos_turnover.report r ON r.assignment=v.assignment JOIN actor ON v.contractor=actor.who
+    CROSS JOIN LATERAL jsonb_array_elements(webos_turnover.revisits_view(r.assignment,actor.who)) d(val)
+    WHERE v.cancelled_at IS NULL AND d.val->>'visit'=v.visit::text
+    UNION ALL
+    SELECT jsonb_build_object('role','leasing','id',r.assignment,'unit',r.unit_context,'title',r.visit_context->>'title',
+        'revision',r.revision,'stage',r.stage,'leasing',webos_turnover.leasing_view(r.assignment))
+    FROM actor JOIN webos_turnover.leasing_reviewer g ON g.person=actor.who AND g.ended_at IS NULL
+    JOIN webos_turnover.report r ON r.assignment=g.assignment JOIN LATERAL webos_turnover.eligible_reviewers(r.business) u ON u.person=actor.who AND g.review_appointment_since IS NOT DISTINCT FROM u.appointment_since
+$$;
+
+ALTER FUNCTION webos_turnover.change(uuid,uuid,integer,jsonb,bytea) RENAME TO inspection_change;
+REVOKE EXECUTE ON FUNCTION webos_turnover.inspection_change(uuid,uuid,integer,jsonb,bytea) FROM :"files_role";
+CREATE FUNCTION webos_turnover.change(target uuid,request_id uuid,expected integer,cmd jsonb,picture bytea) RETURNS integer
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.actor('replace'); action text:=cmd->>'action'; item_id uuid:=(cmd->>'item')::uuid;
+    visit_id uuid:=(cmd->>'visit')::uuid; r webos_turnover.report; prior webos_turnover.change_log;
+    signature bytea; manager boolean; entitled boolean; correction webos_turnover.change_log;
+    chosen jsonb; reviewer_subject text; signer_name text; accepted bigint; visit_info jsonb; returned integer; appointment_since timestamptz;
+BEGIN
+    SELECT * INTO r FROM webos_turnover.report WHERE assignment=target FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Turnover unavailable' USING ERRCODE='42501'; END IF;
+    IF action NOT IN ('assign-revisit','cancel-revisit','complete-revisit','set-reviewer','set-hold','release') THEN
+        IF action IN ('submit','approve') AND EXISTS(SELECT FROM webos_turnover.revisit v
+            WHERE v.assignment=target AND v.cancelled_at IS NULL AND NOT EXISTS(SELECT FROM webos_turnover.revisit_completion c WHERE c.visit=v.visit)) THEN
+            IF NOT EXISTS(SELECT FROM webos_turnover.visible() x WHERE x.assignment=target) THEN
+                RAISE EXCEPTION 'Turnover unavailable' USING ERRCODE='42501'; END IF;
+            IF NOT EXISTS(SELECT FROM webos_turnover.change_log l WHERE (l.assignment,l.id,l.actor)=(target,request_id,who)) THEN
+                RAISE EXCEPTION 'The assigned contractor visit is outstanding.' USING ERRCODE='WF409'; END IF;
+        END IF;
+        RETURN webos_turnover.inspection_change(target,request_id,expected,cmd,picture);
+    END IF;
+    manager:=EXISTS(SELECT FROM webos_teams.member m WHERE (m.business,m.subject,m.role)=(r.business,who,'manager')) AND r.manager=who;
+    IF action='complete-revisit' THEN
+        SELECT v INTO visit_info FROM jsonb_array_elements(webos_field_service.my_visits()) v WHERE v->>'assignment'=visit_id::text;
+        entitled:=visit_info IS NOT NULL AND EXISTS(SELECT FROM webos_turnover.revisit v WHERE
+            (v.assignment,v.item,v.visit,v.contractor)=(target,item_id,visit_id,who) AND v.cancelled_at IS NULL);
+    ELSIF action='release' THEN
+        entitled:=EXISTS(SELECT FROM webos_turnover.leasing_reviewer g JOIN webos_turnover.eligible_reviewers(r.business) u ON u.person=g.person
+            WHERE (g.assignment,g.person)=(target,who) AND g.ended_at IS NULL AND g.review_appointment_since IS NOT DISTINCT FROM u.appointment_since);
+    ELSE entitled:=manager; END IF;
+    IF NOT entitled THEN RAISE EXCEPTION 'No authority for this turnover handoff.' USING ERRCODE='42501'; END IF;
+    signature:=sha256(convert_to(cmd::text||'/','UTF8'));
+    SELECT * INTO prior FROM webos_turnover.change_log l WHERE (l.assignment,l.id)=(target,request_id);
+    IF FOUND THEN
+        IF prior.actor<>who OR prior.fingerprint<>signature THEN RAISE EXCEPTION 'Request ID already used' USING ERRCODE='WF409'; END IF;
+        RETURN prior.revision;
+    END IF;
+    IF r.revision<>expected THEN RAISE EXCEPTION 'Refresh this turnover' USING ERRCODE='WF409'; END IF;
+    IF EXISTS(SELECT FROM webos_turnover.leasing_release WHERE assignment=target) AND action<>'set-reviewer' THEN
+        RAISE EXCEPTION 'This unit has already been released.' USING ERRCODE='WF409'; END IF;
+    SELECT username INTO STRICT signer_name FROM webos_identity.account WHERE subject=who AND NOT disabled;
+    CASE action
+    WHEN 'assign-revisit' THEN
+        PERFORM pg_advisory_xact_lock(4857,hashtext(visit_id::text));
+        SELECT * INTO correction FROM webos_turnover.change_log l WHERE l.assignment=target AND l.action='return' ORDER BY l.revision DESC LIMIT 1;
+        SELECT x INTO chosen FROM webos_turnover.revisit_options(target) x WHERE x->>'id'=visit_id::text;
+        IF r.stage<>'returned' OR correction.item IS DISTINCT FROM item_id OR chosen IS NULL OR
+            EXISTS(SELECT FROM webos_turnover.revisit v WHERE (v.assignment,v.requested_revision)=(target,correction.revision) AND v.cancelled_at IS NULL) THEN
+            RAISE EXCEPTION 'Choose an available second visit for the returned item.' USING ERRCODE='WF409'; END IF;
+        INSERT INTO webos_turnover.revisit(visit,assignment,item,requested_revision,scheduled,instruction,contractor,contractor_name,issued_by)
+            VALUES(visit_id,target,item_id,correction.revision,chosen->>'date',correction.note,chosen->>'worker',chosen->>'username',who);
+    WHEN 'cancel-revisit' THEN
+        UPDATE webos_turnover.revisit v SET cancelled_at=statement_timestamp(),cancellation=cmd->>'reason',cancelled_by=who
+        WHERE (v.visit,v.assignment,v.item)=(visit_id,target,item_id) AND v.cancelled_at IS NULL
+            AND NOT EXISTS(SELECT FROM webos_turnover.revisit_completion c WHERE c.visit=v.visit);
+        IF NOT FOUND THEN RAISE EXCEPTION 'Choose an outstanding contractor visit.' USING ERRCODE='WF409'; END IF;
+    WHEN 'complete-revisit' THEN
+        IF r.stage<>'returned' OR EXISTS(SELECT FROM webos_turnover.revisit_completion c WHERE c.visit=visit_id) THEN
+            RAISE EXCEPTION 'This correction is no longer open.' USING ERRCODE='WF409'; END IF;
+        IF visit_info->>'acceptedRevision' IS NULL THEN
+            PERFORM webos_field_service.complete_visit(r.business,visit_id,request_id,cmd->>'fieldRevision');
+        ELSIF visit_info->>'acceptedRevision' IS DISTINCT FROM cmd->>'fieldRevision' THEN
+            RAISE EXCEPTION 'Refresh the completed Field Service visit.' USING ERRCODE='WF409';
+        END IF;
+        SELECT z.accepted INTO STRICT accepted FROM webos_field_service.visit_receipt z WHERE z.assignment=visit_id;
+        INSERT INTO webos_turnover.revisit_completion(visit,accepted,note,signer,signer_name)
+            VALUES(visit_id,accepted,cmd->>'completion',who,signer_name);
+        UPDATE webos_turnover.item SET completion=cmd->>'completion',closed=true WHERE (assignment,id)=(target,item_id);
+        UPDATE webos_turnover.report SET stage='review' WHERE assignment=target;
+    WHEN 'set-reviewer' THEN
+        SELECT a.subject INTO reviewer_subject FROM webos_identity.account a WHERE a.username=cmd->>'username';
+        IF reviewer_subject IS NULL THEN RAISE EXCEPTION 'Choose an eligible leasing reviewer.' USING ERRCODE='WF409'; END IF;
+        IF (cmd->>'active')::boolean THEN
+            SELECT u.appointment_since INTO appointment_since FROM webos_turnover.eligible_reviewers(r.business) u WHERE u.person=reviewer_subject;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Choose an eligible leasing reviewer.' USING ERRCODE='WF409'; END IF;
+            UPDATE webos_turnover.leasing_reviewer g SET ended_at=statement_timestamp() WHERE (g.assignment,g.person)=(target,reviewer_subject)
+                AND g.ended_at IS NULL AND g.review_appointment_since IS DISTINCT FROM appointment_since;
+            INSERT INTO webos_turnover.leasing_reviewer(assignment,person,given_by,review_appointment_since) VALUES(target,reviewer_subject,who,appointment_since)
+                ON CONFLICT(assignment,person) WHERE ended_at IS NULL DO NOTHING;
+        ELSE UPDATE webos_turnover.leasing_reviewer g SET ended_at=statement_timestamp() WHERE (g.assignment,g.person)=(target,reviewer_subject) AND ended_at IS NULL;
+        END IF;
+    WHEN 'set-hold' THEN
+        IF NOT EXISTS(SELECT FROM webos_turnover.item i WHERE (i.assignment,i.id)=(target,item_id)) THEN
+            RAISE EXCEPTION 'Choose a documented issue.' USING ERRCODE='WF409'; END IF;
+        IF (cmd->>'active')::boolean THEN
+            IF EXISTS(SELECT FROM webos_turnover.item i WHERE (i.assignment,i.id)=(target,item_id) AND i.closed) THEN
+                RAISE EXCEPTION 'Choose an open issue.' USING ERRCODE='WF409'; END IF;
+            IF EXISTS(SELECT FROM webos_turnover.leasing_hold h WHERE (h.assignment,h.item)=(target,item_id) AND h.cleared_at IS NULL) THEN
+                RAISE EXCEPTION 'This issue already prevents leasing.' USING ERRCODE='WF409'; END IF;
+            INSERT INTO webos_turnover.leasing_hold(assignment,item,reason,raised_by) VALUES(target,item_id,cmd->>'reason',who);
+        ELSE
+            UPDATE webos_turnover.leasing_hold h SET cleared_at=statement_timestamp(),resolution=cmd->>'reason',cleared_by=who
+            WHERE (h.assignment,h.item)=(target,item_id) AND h.cleared_at IS NULL;
+            IF NOT FOUND THEN RAISE EXCEPTION 'This leasing hold has been cleared.' USING ERRCODE='WF409'; END IF;
+        END IF;
+    WHEN 'release' THEN
+        IF r.stage<>'approved' OR EXISTS(SELECT FROM webos_turnover.leasing_hold h WHERE h.assignment=target AND h.cleared_at IS NULL) THEN
+            RAISE EXCEPTION 'Approve the inspection and clear each leasing hold first.' USING ERRCODE='WF409'; END IF;
+        INSERT INTO webos_turnover.leasing_release(assignment,actor,actor_name) VALUES(target,who,signer_name);
+    END CASE;
+    UPDATE webos_turnover.report SET revision=revision+1 WHERE assignment=target RETURNING revision INTO returned;
+    INSERT INTO webos_turnover.change_log(assignment,id,fingerprint,revision,action,item,note,actor)
+        VALUES(target,request_id,signature,returned,action,item_id,coalesce(cmd->>'reason',cmd->>'completion',''),who);
+    RETURN returned;
+END $$;
+
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA webos_turnover FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_turnover.open_report(uuid),webos_turnover.change(uuid,uuid,integer,jsonb,bytea),
+    webos_turnover.revisit_options(uuid),webos_turnover.handoffs(),webos_turnover.assignments(),
+    webos_turnover.bind(uuid,uuid,text,text,text) TO :"files_role";
+COMMIT;

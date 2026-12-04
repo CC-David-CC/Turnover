@@ -57,7 +57,11 @@ def mutation(request):
             raise Denied('Choose a JPEG, PNG or WebP photo of at most 16 MiB')
     else:
         fields = {'issue': ('item','room','note'), 'edit': ('item','room','note','closed','completion'),
-                  'submit': (), 'return': ('item','reason'), 'approve': ()}.get(action) if isinstance(action, str) else None
+                  'submit': (), 'return': ('item','reason'), 'approve': (),
+                  'assign-revisit': ('item','visit'), 'cancel-revisit': ('item','visit','reason'),
+                  'complete-revisit': ('item','visit','completion','fieldRevision'),
+                  'set-reviewer': ('username','active'), 'set-hold': ('item','reason','active'),
+                  'release': ()}.get(action) if isinstance(action, str) else None
         if fields is None or request['data'] is not None:
             raise Denied('Unknown turnover command')
         exact(cmd, ('action', *fields))
@@ -70,8 +74,18 @@ def mutation(request):
         if type(cmd['closed']) is not bool:
             raise Denied('Expected a completion status')
         label(cmd['completion'], 2000, required=cmd['closed'])
-    if action == 'return':
+    if 'reason' in cmd:
         label(cmd['reason'], 1000)
+    if 'visit' in cmd:
+        key(cmd['visit'])
+    if 'active' in cmd and type(cmd['active']) is not bool:
+        raise Denied('Expected an appointment or hold status')
+    if action == 'set-reviewer':
+        label(cmd['username'], 120)
+    if action == 'complete-revisit':
+        label(cmd['completion'], 2000)
+        revision = label(cmd['fieldRevision'], 56)
+        edition(key(revision.partition('.')[0]), revision)
     return json.dumps(cmd, ensure_ascii=False), data
 
 
@@ -80,7 +94,7 @@ def dispatch(store, principal, request):
         raise Denied('Sign in for assigned turnovers')
     operation = request.get('operation')
     commands = {
-        'list': (), 'assignments': (), 'units': ('portfolio','edition'),
+        'list': (), 'assignments': (), 'units': ('portfolio','edition'), 'handoffs': (), 'revisit-options': ('assignment',),
         'bind': ('assignment','portfolio','edition','book','unit'), 'open': ('assignment',),
         'photo': ('assignment','photo'), 'change': ('assignment','requestId','expected','command','data'),
     }
@@ -114,6 +128,10 @@ def dispatch(store, principal, request):
             rows = db.execute('SELECT * FROM webos_turnover.units(%s,%s)', (project,rev))
         elif operation == 'assignments':
             rows = db.execute('SELECT * FROM webos_turnover.assignments()')
+        elif operation == 'handoffs':
+            rows = db.execute('SELECT * FROM webos_turnover.handoffs()')
+        elif operation == 'revisit-options':
+            rows = db.execute('SELECT * FROM webos_turnover.revisit_options(%s)', (target,))
         else:
             rows = db.execute('SELECT * FROM webos_turnover.list_reports()')
         return {'entries':[row[0] for row in rows]}

@@ -21,7 +21,8 @@ export function mount(host) {
   const content = element('div',undefined,'turn-page');
   page.append(status,content); scroll.append(page); root.append(scroll);
   const subject = host.storage.signedInSubject();
-  let list = [], choices = [], outbox = [], report = null, draftRoom = '', busy = false, dead = false;
+  let list = [], choices = [], handoffs = [], outbox = [], report = null, draftRoom = '', busy = false, dead = false;
+  let lastCommand = null;
   const valid = () => !dead && !host.signal.aborted && subject && subject === host.storage.signedInSubject();
   function message(text,error=false) {
     if (!valid()) return;
@@ -71,14 +72,14 @@ export function mount(host) {
   async function refresh(selected=report?.id) {
     outbox = await pending(subject);
     try {
-      const [mine,assignments] = await Promise.all([request('list'),request('assignments')]);
-      list=mine.entries; choices=assignments.entries.filter(a=>!list.some(r=>r.id===a.id));
+      const [mine,assignments,delegated] = await Promise.all([request('list'),request('assignments'),request('handoffs')]);
+      list=mine.entries; choices=assignments.entries.filter(a=>!list.some(r=>r.id===a.id));handoffs=delegated.entries;
     } catch(err) {
       if (!outbox.length) throw err;
       report=null; renderList(); message('Queued on this phone. Reconnect to submit your photo.'); return;
     }
     if (selected && list.some(r=>r.id===selected)) await open(selected);
-    else if (list.length===1 && !choices.length) await open(list[0].id);
+    else if (list.length===1 && !choices.length && !handoffs.length) await open(list[0].id);
     else {report=null;renderList();}
   }
   async function refreshAction() {message('');await refresh();}
@@ -86,8 +87,9 @@ export function mount(host) {
     content.replaceChildren(element('h1','Turnovers'));
     for(const row of list) content.append(block(element('h2',unitName(row.unit)),element('p',row.visit.title),
       element('p',stages[row.stage],'turn-label'),button('Open turnover',()=>open(row.id),true)));
+    for(const handoff of handoffs) content.append(handoffCard(handoff));
     if(choices.length) content.append(button('Set up a turnover',setup,true));
-    if(!list.length&&!choices.length&&!outbox.length)content.append(element('p','No assigned turnovers.'));
+    if(!list.length&&!choices.length&&!handoffs.length&&!outbox.length)content.append(element('p','No assigned turnovers.'));
     queuedControls();
     content.append(button('Refresh',refreshAction));
   }
@@ -96,7 +98,7 @@ export function mount(host) {
     const projects=[];let after=null;
     do {const page=await request('project-list',{after},'property-management');projects.push(...page.projects);after=page.next;} while(after);
     if(!projects.length)throw Error('Save a Property Management portfolio to choose a unit.');
-    const visits=select(choices.map(x=>[x.id,x.title]),'Assigned Field Service visit');
+    const visits=select(choices.map(x=>[x.id,[x.title,x.date,x.start,x.workerName].filter(Boolean).join(' · ')]),'Assigned Field Service visit');
     const portfolios=select(projects.map(x=>[x.id,x.title]),'Property Management portfolio');
     const units=select([],'Property and unit');let available=[],generation=0;
     const save=button('Assign unit to visit',async()=>{
@@ -184,8 +186,14 @@ export function mount(host) {
     });
     area.append(b,picker);return area;
   }
+  async function commit(id,revision,command) {
+    const key=JSON.stringify([id,revision,command]);
+    if(lastCommand?.key!==key)lastCommand={key,id:crypto.randomUUID()};
+    await request('change',{assignment:id,requestId:lastCommand.id,expected:revision,command,data:null});
+    lastCommand=null;
+  }
   async function change(command) {
-    await request('change',{assignment:report.id,requestId:crypto.randomUUID(),expected:report.revision,command,data:null});
+    await commit(report.id,report.revision,command);
     await open(report.id);
   }
   function captureBlock() {
@@ -230,14 +238,105 @@ export function mount(host) {
       await change({action:'return',item:it.id,reason:reason.value.trim()});message('Item returned to the worker.');
     },true),button('Cancel',()=>box.replaceChildren())));reason.focus();
   }
+  function explain(box,prompt,confirm,fn) {
+    const note=textField('',1000);
+    box.replaceChildren(field(prompt,note),controls(button(confirm,async()=>{
+      if(!note.value.trim())throw Error(prompt+'.');
+      await fn(note.value.trim());
+    },true),button('Cancel',()=>box.replaceChildren())));note.focus();
+  }
+  async function chooseRevisit(it,box) {
+    const {entries}=await request('revisit-options',{assignment:report.id});
+    if(!entries.length){
+      box.replaceChildren(element('p','Assign a second visit on this job to another worker in Field Service.'));
+      return;
+    }
+    const picker=select(entries.map(x=>[x.id,[x.date,x.start,x.username,x.title].filter(Boolean).join(' · ')]),'Assigned second visit');
+    box.replaceChildren(field('Assigned second visit',picker),controls(button('Assign this visit',async()=>{
+      await change({action:'assign-revisit',item:it.id,visit:picker.value});
+      message('Correction assigned to the contractor.');
+    },true),button('Cancel',()=>box.replaceChildren())));
+  }
+  function leasingStatus(lease,stage) {
+    const holds=lease.holds.filter(h=>!h.clearedAt);
+    const card=block(element('h2','Leasing status'));
+    if(lease.release)card.append(element('p','Released for leasing by '+lease.release.by+' · '+new Date(lease.release.at).toLocaleString()));
+    else if(holds.length)card.append(element('p','Release on hold','turn-return'));
+    else card.append(element('p',stage==='approved'?'Ready for the leasing decision':'Awaiting inspection approval'));
+    for(const h of holds)card.append(element('p',h.room+' · '+h.reason));
+    for(const h of lease.holds.filter(x=>x.clearedAt))card.append(element('p','Cleared · '+h.room+' · '+h.resolution,'turn-label'));
+    return card;
+  }
+  function handoffCard(row) {
+    const card=block(element('h2',unitName(row.unit)),element('p',row.title));
+    if(row.role==='leasing'){
+      card.append(leasingStatus(row.leasing,row.stage));
+      if(!row.leasing.release){
+        const release=button('Release unit for leasing',async()=>{
+          await commit(row.id,row.revision,{action:'release'});await refresh(null);message('Unit released for leasing.');
+        },true);
+        release.disabled=row.stage!=='approved'||row.leasing.holds.some(h=>!h.clearedAt);
+        card.append(release);
+      }
+      return card;
+    }
+    const v=row.detail;
+    card.append(element('h3','Contractor revisit'),element('p',v.date+' · '+v.room),
+      element('p',v.issue),element('p',v.instruction));
+    if(v.completedAt){
+      card.append(element('p',v.completion),element('p','Completed by '+v.completedBy+' · '+new Date(v.completedAt).toLocaleString(),'turn-label'));
+    }else{
+      const note=textField();
+      card.append(field('Work completed on this visit',note),button('Complete visit and send for review',async()=>{
+        if(!note.value.trim())throw Error('Describe what you completed on this visit.');
+        await commit(row.id,row.revision,{action:'complete-revisit',item:v.item,visit:v.visit,fieldRevision:row.fieldRevision,completion:note.value.trim()});
+        await refresh(null);message('Field Service visit completed and correction sent to the manager.');
+      },true));
+    }
+    return card;
+  }
+  function managerLeasing(r){
+    const card=leasingStatus(r.leasing,r.stage);
+    const grant=r.reviewers.filter(u=>!u.assigned);
+    if(grant.length){
+      const reviewer=select(grant.map(u=>[u.name,u.name]),'Leasing reviewer');
+      card.append(field('Leasing reviewer',reviewer),button('Assign leasing reviewer',async()=>{
+        await change({action:'set-reviewer',username:reviewer.value,active:true});message('Leasing reviewer assigned to this unit.');
+      }));
+    }
+    for(const u of r.reviewers.filter(x=>x.assigned))card.append(controls(element('span','Leasing reviewer · '+u.name),button('Remove '+u.name,async()=>{
+      await change({action:'set-reviewer',username:u.name,active:false});message('Leasing access removed.');
+    })));
+    return card;
+  }
   function itemCard(it,editable) {
     const box=block(element('h2',it.room),element('p',it.closed?'Complete':'Open','turn-status'),
       element('p',it.note||'Condition photo'),element('p','Recorded by '+it.by,'turn-label'));
     if(it.completion)box.append(element('p','Completion note · '+it.completion));
     const target=element('div',undefined,'turn-page');const actions=controls();
+    const visits=report.revisits.filter(v=>v.item===it.id);
+    for(const v of visits){
+      box.append(element('p','Contractor revisit · '+v.date+' · '+v.contractor));
+      if(v.cancelledAt)box.append(element('p','Cancelled · '+v.cancellation,'turn-label'));
+      else if(v.completedAt)box.append(element('p','Visit completed by '+v.completedBy+' · '+new Date(v.completedAt).toLocaleString(),'turn-label'));
+      else if(report.role==='manager')actions.append(button('Cancel contractor revisit',()=>explain(target,'Reason for cancelling','Cancel this visit assignment',async reason=>{
+        await change({action:'cancel-revisit',item:it.id,visit:v.visit,reason});message('Contractor revisit cancelled.');
+      })));
+    }
     for(const p of report.photos.filter(p=>p.item===it.id)) actions.append(button('View '+p.kind+' photo',()=>showPhoto(p,it,target)));
     if(editable)actions.append(button('Edit item',()=>editItem(it)),camera('after',()=>({item:it.id,room:it.room})));
     if(report.role==='manager'&&report.stage==='review')actions.append(button('Return item',()=>returnItem(it,target)));
+    if(report.role==='manager'){
+      if(report.stage==='returned'&&report.history.findLast(h=>h.action==='return')?.item===it.id&&
+          !visits.some(v=>!v.completedAt&&!v.cancelledAt))actions.append(button('Assign contractor revisit',()=>chooseRevisit(it,target)));
+      const held=report.leasing.holds.some(h=>h.item===it.id&&!h.clearedAt);
+      if(!report.leasing.release&&(held||!it.closed)){
+        const title=held?'Clear leasing hold':'Hold leasing for this issue';
+        actions.append(button(title,()=>explain(target,held?'Resolution of leasing hold':'Why this prevents leasing',title,async reason=>{
+          await change({action:'set-hold',item:it.id,active:!held,reason});message(held?'Leasing hold cleared.':'Leasing hold recorded.');
+        })));
+      }
+    }
     box.append(actions,target);box.dataset.item=it.id;return box;
   }
   async function exportPdf() {
@@ -265,7 +364,7 @@ export function mount(host) {
     const hasPending=outbox.some(q=>q.assignment===r.id);
     const editable=worker&&['draft','returned'].includes(r.stage)&&!hasPending;
     const nav=controls(button('Refresh',refreshAction));
-    if(list.length+choices.length>1)nav.append(button('All turnovers',()=>{report=null;message('');renderList();}));
+    if(list.length+choices.length+handoffs.length>1)nav.append(button('All turnovers',async()=>{report=null;message('');await refresh(null);}));
     content.replaceChildren(block(element('h1',unitName(r.unit)),element('p',r.visit.title),element('p',stages[r.stage],'turn-status'),nav));
     const returned=r.history.filter(x=>x.action==='return').at(-1);
     if(r.stage==='returned'&&returned)content.append(block(element('h2','Correction requested','turn-return'),
@@ -273,9 +372,10 @@ export function mount(host) {
     queuedControls();
     if(editable)content.append(captureBlock());
     for(const it of r.items)content.append(itemCard(it,editable));
-    if(editable&&r.photos.length)content.append(button('Submit for review',async()=>{await change({action:'submit'});message('Sent to the manager.');},true));
+    if(editable&&r.photos.length&&!r.revisits.some(v=>!v.completedAt&&!v.cancelledAt))content.append(button('Submit for review',async()=>{await change({action:'submit'});message('Sent to the manager.');},true));
     if(!worker&&r.stage==='review')content.append(button('Approve report',async()=>{await change({action:'approve'});message('Report approved.');},true));
     if(!worker&&r.stage==='approved')content.append(button('Save PDF to Files',exportPdf,true));
+    if(!worker)content.append(managerLeasing(r));
   }
   const online=()=>{if(valid()&&outbox.length)message('Back online. Retry your queued photo.');};
   window.addEventListener('online',online);
