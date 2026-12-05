@@ -373,13 +373,17 @@ BEGIN
     doc:=webos_property.work_document(entry);
     destination:=webos_property.job_path(doc,l.book,l.work_order);
     task:=doc#>destination;
-    IF (task->>'propertyId',nullif(task->>'unitId','')) IS DISTINCT FROM (original->>'propertyId',nullif(original->>'unitId',''))
-        OR coalesce(task->>'status','') NOT IN ('new','assigned','in-progress','waiting')
-        OR task->>'repairTicket' IS NOT NULL THEN
+    IF (task->>'propertyId',nullif(task->>'unitId',''),task->>'repairTicket') IS DISTINCT FROM
+           (original->>'propertyId',nullif(original->>'unitId',''),original->>'repairTicket')
+        OR coalesce(task->>'status','') NOT IN ('new','assigned','in-progress','waiting','completed','closed') THEN
         RAISE EXCEPTION 'Resolve changes to the original Property Management work order before signing closeout' USING ERRCODE='WF409'; END IF;
     stamp:=clock_timestamp();
-    task:=task||jsonb_build_object('status','completed','completedOn',(stamp AT TIME ZONE 'UTC')::date,
-        'updatedAt',webos_field_service.completion_stamp(stamp),'restorationLoss',target,'restorationDecision',review_note);
+    task:=task||jsonb_build_object('updatedAt',webos_field_service.completion_stamp(stamp),
+        'restorationLoss',target,'restorationDecision',review_note);
+    -- Resident-facing completion still follows the linked Help Desk review.
+    IF task->>'repairTicket' IS NULL AND task->>'status' NOT IN ('completed','closed') THEN
+        task:=task||jsonb_build_object('status','completed','completedOn',(stamp AT TIME ZONE 'UTC')::date);
+    END IF;
     next_edition:=entry.ordinal+1;
     SELECT * INTO STRICT spec FROM webos_files.project_codec WHERE codec='property-management/1-json-1';
     packed:=webos_files.write_generated(spec,entry.subject,entry.id,next_edition,jsonb_set(doc,destination,task,false));
