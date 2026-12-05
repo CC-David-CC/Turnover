@@ -105,6 +105,13 @@ MOVE_IN_OPERATIONS = {
     'move-in-offer': ('record',),
 }
 
+CLEANING_OPERATIONS = {
+    'cleaning-options': ('assignment', 'project', 'revision'),
+    'cleaning-bind': ('assignment', 'project', 'revision', 'contract', 'document', 'client', 'site'),
+    'cleaning-accept': ('assignment', 'requestId', 'expected', 'note'),
+    'cleaning-offer': ('assignment',),
+}
+
 
 def move_in_command(cmd, encoded):
     action = cmd.get('action') if isinstance(cmd, dict) else None
@@ -173,12 +180,44 @@ def move_in_request(store, principal, operation, request):
         return {'name':filename,'sha256':checksum,'data':base64.b64encode(data).decode('ascii')}
 
 
+def cleaning_request(store, principal, operation, request):
+    exact(request, ('resource', 'operation', *CLEANING_OPERATIONS[operation]))
+    target = key(request['assignment'])
+    if operation == 'cleaning-options' or operation == 'cleaning-bind':
+        project = key(request['project'])
+        expected = edition(project, request['revision'])
+        if operation == 'cleaning-options':
+            with store.tree(principal) as db:
+                return db.execute('SELECT webos_turnover.cleaning_options(%s,%s,%s)',(target,project,expected)).fetchone()[0]
+        contract = label(request['contract'],64)
+        document = label(request['document'],64)
+        if any(not re.fullmatch(r'[A-Za-z0-9_-]+', value) for value in (contract, document)):
+            raise Denied('Choose a saved service contract and document')
+        client = label(request['client'],41)
+        if not client.startswith('user:'):
+            raise Denied('Choose a client account')
+        key(client[5:])
+        site = label(request['site'],100).strip()
+        with store.mutation(principal) as db:
+            bound, = db.execute('SELECT webos_turnover.cleaning_bind(%s,%s,%s,%s,%s,%s,%s)',
+                               (target,project,expected,contract,document,client,site)).fetchone()
+        return {'id':str(bound)}
+    with store.mutation(principal) as db:
+        if operation == 'cleaning-offer':
+            return db.execute('SELECT webos_turnover.cleaning_offer(%s)',(target,)).fetchone()[0]
+        accepted, = db.execute('SELECT webos_turnover.cleaning_accept(%s,%s,%s,%s)',
+            (target,key(request['requestId']),integer(request['expected'],1,2**31-1),label(request['note'],2000).strip())).fetchone()
+        return {'revision':accepted}
+
+
 def dispatch(store, principal, request):
     if principal.kind != 'registered' or request.get('resource') != 'turnover':
         raise Denied('Sign in for assigned turnovers')
     operation = request.get('operation')
     if isinstance(operation, str) and operation in MOVE_IN_OPERATIONS:
         return move_in_request(store, principal, operation, request)
+    if isinstance(operation, str) and operation in CLEANING_OPERATIONS:
+        return cleaning_request(store, principal, operation, request)
     commands = {
         'list': (), 'assignments': (), 'units': ('portfolio','edition'), 'handoffs': (), 'revisit-options': ('assignment',),
         'bind': ('assignment','portfolio','edition','book','unit'), 'open': ('assignment',),

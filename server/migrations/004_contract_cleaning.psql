@@ -1,0 +1,262 @@
+BEGIN;
+
+CREATE TABLE webos_turnover.cleaning_contract (
+    assignment uuid PRIMARY KEY REFERENCES webos_turnover.report,
+    source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    contract text NOT NULL, document text NOT NULL, title text NOT NULL,
+    document_name text NOT NULL, document_digest text NOT NULL REFERENCES webos_files.content,
+    client text NOT NULL REFERENCES webos_identity.subject
+);
+CREATE TABLE webos_turnover.cleaning_review (
+    assignment uuid PRIMARY KEY REFERENCES webos_turnover.cleaning_contract,
+    request uuid NOT NULL, initial_visit bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    revision integer NOT NULL, note text NOT NULL CHECK(char_length(btrim(note)) BETWEEN 1 AND 2000),
+    reviewer text NOT NULL REFERENCES webos_identity.subject, reviewed_at timestamptz NOT NULL,
+    digest text NOT NULL REFERENCES webos_files.content,
+    FOREIGN KEY(assignment,revision) REFERENCES webos_turnover.change_log(assignment,revision)
+);
+CREATE TABLE webos_turnover.cleaning_delivery (
+    assignment uuid PRIMARY KEY REFERENCES webos_turnover.cleaning_review,
+    offer uuid NOT NULL UNIQUE REFERENCES webos_exchange.offer
+);
+ALTER TABLE webos_turnover.cleaning_contract ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_turnover.cleaning_review ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_turnover.cleaning_delivery ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_turnover.cleaning_options(target uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE visit jsonb; file record; choices jsonb; clients jsonb; who text:=webos_files.require_app_project('contracts/1-json-1','read');
+BEGIN
+    SELECT x INTO visit FROM webos_turnover.field_assignments() x WHERE x->>'id'=target::text;
+    IF visit IS NULL THEN RAISE EXCEPTION 'Choose a current Field Service assignment' USING ERRCODE='42501'; END IF;
+    SELECT p.id,p.ordinal INTO file FROM webos_files.current_app_project p
+      WHERE (p.subject,p.id,p.codec)=(who,project_id,'contracts/1-json-1');
+    IF NOT FOUND OR expected IS DISTINCT FROM file.id::text||'.'||file.ordinal THEN
+        RAISE EXCEPTION 'Reopen the saved Contracts project' USING ERRCODE='WF409'; END IF;
+    SELECT coalesce(jsonb_agg(jsonb_build_object('contract',c.id,'title',c.title,'document',a.id,'name',name.filename,'sha256',a.digest)
+      ORDER BY c.title,name.filename,c.id,a.id),'[]') INTO choices
+    FROM webos_contracts.book b JOIN webos_contracts.contract c USING(book)
+    JOIN webos_contracts.attachment a ON (a.book,a.contract)=(c.book,c.id)
+    JOIN webos_files.content body ON body.digest=a.digest
+    CROSS JOIN LATERAL (SELECT split_part(a.path,'/',4) filename) name
+    WHERE (b.owner_subject,b.item,b.ordinal)=(who,file.id,file.ordinal)
+      AND c.kind='service' AND c.status='active' AND c.attrs->>'deletedAt' IS NULL AND a.attrs->>'deletedAt' IS NULL
+      AND name.filename ~* '^[^/\\[:cntrl:]]+\.pdf$' AND left(name.filename,1)<>'.' AND name.filename !~ '[%?#]'
+      AND octet_length(name.filename) BETWEEN 1 AND 255 AND octet_length(body.bytes) BETWEEN 6 AND 16777216
+      AND substring(body.bytes FROM 1 FOR 5)=convert_to('%PDF-','UTF8');
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username,a.subject),'[]') INTO clients
+      FROM webos_business.affiliation f JOIN webos_identity.account a ON a.subject=f.person
+      WHERE f.business=(visit->>'business')::uuid AND f.relationship='customer' AND f.until_at IS NULL AND NOT a.disabled;
+    RETURN jsonb_build_object('documents',choices,'clients',clients);
+END $$;
+
+CREATE FUNCTION webos_turnover.cleaning_bind(target uuid, project_id uuid, expected text, contract_id text, document_id text,
+    client_id text, site text) RETURNS uuid
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.actor('replace'); prior webos_turnover.cleaning_contract; inspection webos_turnover.report;
+    visit jsonb; options jsonb; contract_document jsonb; source_id bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4857,hashtext(target::text));
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO inspection FROM webos_turnover.report r WHERE r.assignment=target;
+    IF FOUND THEN
+        IF inspection.manager IS DISTINCT FROM webos_teams.manager(inspection.business) THEN
+            RAISE EXCEPTION 'Assigned report unavailable' USING ERRCODE='42501'; END IF;
+        SELECT * INTO prior FROM webos_turnover.cleaning_contract m WHERE m.assignment=target;
+        IF FOUND AND (prior.contract,prior.document,prior.client,inspection.unit_context->>'propertyName')=(contract_id,document_id,client_id,site)
+          AND EXISTS(SELECT FROM webos_exchange.revision_info f WHERE f.revision=prior.source AND (f.id,f.token)=(project_id,expected)) THEN
+            RETURN target;
+        END IF;
+        RAISE EXCEPTION 'This visit already has a report' USING ERRCODE='WF409';
+    END IF;
+    SELECT x INTO visit FROM webos_turnover.assignments() x WHERE x->>'id'=target::text;
+    IF visit IS NULL OR visit->>'worker'=who OR client_id IN (who,visit->>'worker') THEN
+        RAISE EXCEPTION 'Choose a cleaner and a separate client' USING ERRCODE='42501'; END IF;
+    PERFORM webos_teams.manager((visit->>'business')::uuid);
+    options:=webos_turnover.cleaning_options(target,project_id,expected);
+    SELECT x INTO contract_document FROM jsonb_array_elements(options->'documents') x
+      WHERE (x->>'contract',x->>'document')=(contract_id,document_id);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose a PDF from this active service contract' USING ERRCODE='WF409'; END IF;
+    PERFORM FROM webos_business.affiliation f JOIN webos_identity.account a ON a.subject=f.person
+      WHERE (f.business,f.person,f.relationship)=((visit->>'business')::uuid,client_id,'customer')
+        AND f.until_at IS NULL AND NOT a.disabled FOR SHARE OF f,a;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Choose a client with an accepted customer invitation' USING ERRCODE='42501'; END IF;
+    source_id:=webos_exchange.catalog_reference('contracts/1-json-1',who,project_id,expected);
+    INSERT INTO webos_turnover.report(assignment,manager,business,worker,visit_context,unit_context)
+      VALUES(target,who,(visit->>'business')::uuid,visit->>'worker',visit-ARRAY['worker','business','id'],
+        jsonb_build_object('kind','contract-cleaning','propertyName',site));
+    INSERT INTO webos_turnover.cleaning_contract VALUES(target,source_id,contract_id,document_id,contract_document->>'title',
+        contract_document->>'name',contract_document->>'sha256',client_id);
+    RETURN target;
+END $$;
+
+CREATE OR REPLACE FUNCTION webos_turnover.revisit_options(target uuid) RETURNS SETOF jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT choice||jsonb_build_object('username',choice->>'workerName') FROM webos_turnover.assignments() choice
+    JOIN webos_turnover.report r ON (r.assignment,r.manager)=(target,webos_teams.actor('read'))
+    WHERE r.stage='returned' AND choice->>'business'=r.business::text
+        AND (choice->>'project',choice->>'branch',choice->>'job')=
+            (r.visit_context->>'project',r.visit_context->>'branch',r.visit_context->>'job')
+        AND choice->>'visit'<>r.visit_context->>'visit'
+        AND (choice->>'worker'<>r.worker OR EXISTS(SELECT FROM webos_turnover.cleaning_contract c WHERE c.assignment=target))
+        AND NOT EXISTS(SELECT FROM webos_turnover.revisit v WHERE v.visit=(choice->>'id')::uuid)
+        AND NOT EXISTS(SELECT FROM webos_turnover.report existing WHERE existing.assignment=(choice->>'id')::uuid)
+$$;
+
+ALTER FUNCTION webos_turnover.open_report(uuid) RENAME TO open_turnover_report;
+REVOKE EXECUTE ON FUNCTION webos_turnover.open_turnover_report(uuid) FROM :"files_role";
+CREATE FUNCTION webos_turnover.open_report(target uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE detail jsonb:=webos_turnover.open_turnover_report(target); service jsonb; visits jsonb;
+BEGIN
+    SELECT jsonb_build_object('contract',c.contract,'title',c.title,'source',source.token,'document',c.document_name,
+        'documentSHA256',c.document_digest,'reviewNote',r.note,'reviewedAt',r.reviewed_at,'reportSHA256',r.digest,'delivery',d.offer)
+    INTO service FROM webos_turnover.cleaning_contract c JOIN webos_exchange.revision_info source ON source.revision=c.source
+    LEFT JOIN webos_turnover.cleaning_review r USING(assignment) LEFT JOIN webos_turnover.cleaning_delivery d USING(assignment)
+    WHERE c.assignment=target;
+    IF service IS NULL THEN RETURN detail; END IF;
+    SELECT coalesce(jsonb_agg(v.value||jsonb_build_object('requestedRevision',r.requested_revision) ORDER BY v.n),'[]') INTO visits
+      FROM jsonb_array_elements(detail->'revisits') WITH ORDINALITY v(value,n)
+      JOIN webos_turnover.revisit r ON r.visit=(v.value->>'visit')::uuid;
+    RETURN (detail-ARRAY['leasing','reviewers'])||jsonb_build_object('cleaning',service,'revisits',visits);
+END $$;
+
+ALTER FUNCTION webos_turnover.change(uuid,uuid,integer,jsonb,bytea) RENAME TO turnover_change;
+REVOKE EXECUTE ON FUNCTION webos_turnover.turnover_change(uuid,uuid,integer,jsonb,bytea) FROM :"files_role";
+CREATE FUNCTION webos_turnover.change(target uuid,request_id uuid,expected integer,cmd jsonb,picture bytea) RETURNS integer
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE inspection webos_turnover.report; who text; visit jsonb; action text:=cmd->>'action';
+BEGIN
+    IF NOT EXISTS(SELECT FROM webos_turnover.cleaning_contract c WHERE c.assignment=target) THEN
+        RETURN webos_turnover.turnover_change(target,request_id,expected,cmd,picture); END IF;
+    IF action IN ('release','set-hold','set-reviewer','approve') THEN
+        IF NOT EXISTS(SELECT FROM webos_turnover.visible() v WHERE v.assignment=target) THEN
+            RAISE EXCEPTION 'Cleaning report unavailable' USING ERRCODE='42501'; END IF;
+        RAISE EXCEPTION 'Use the cleaning reinspection to approve the report' USING ERRCODE='WF409';
+    END IF;
+    IF action IN ('issue','edit','photo') THEN
+        SELECT * INTO STRICT inspection FROM webos_turnover.report r WHERE r.assignment=target FOR UPDATE;
+        IF inspection.stage='returned' AND NOT EXISTS(
+            SELECT FROM webos_turnover.change_log l WHERE (l.assignment,l.id)=(target,request_id)) THEN
+            IF NOT EXISTS(SELECT FROM webos_turnover.visible() v WHERE v.assignment=target) THEN
+                RAISE EXCEPTION 'Cleaning report unavailable' USING ERRCODE='42501'; END IF;
+            RAISE EXCEPTION 'Record the correction through the assigned rework visit' USING ERRCODE='WF409';
+        END IF;
+    END IF;
+    IF action='submit' THEN
+        who:=webos_teams.actor('replace');
+        SELECT * INTO STRICT inspection FROM webos_turnover.report r WHERE r.assignment=target FOR UPDATE;
+        IF inspection.worker<>who THEN RAISE EXCEPTION 'Assigned cleaner required' USING ERRCODE='42501'; END IF;
+        IF NOT EXISTS(SELECT FROM webos_turnover.change_log l WHERE (l.assignment,l.id)=(target,request_id)) THEN
+            IF inspection.stage<>'draft' OR inspection.revision<>expected THEN
+                RAISE EXCEPTION 'Complete the assigned rework visit or refresh the cleaning report' USING ERRCODE='WF409'; END IF;
+            SELECT x INTO visit FROM jsonb_array_elements(webos_field_service.my_visits()) x WHERE x->>'assignment'=target::text;
+            IF NOT FOUND THEN RAISE EXCEPTION 'Current cleaning assignment required' USING ERRCODE='42501'; END IF;
+            IF visit->>'acceptedRevision' IS NULL THEN
+                PERFORM webos_field_service.complete_visit(inspection.business,target,request_id,visit->>'revision');
+            END IF;
+        END IF;
+    END IF;
+    RETURN webos_turnover.turnover_change(target,request_id,expected,cmd,picture);
+END $$;
+
+CREATE FUNCTION webos_turnover.cleaning_csv(report jsonb, reviewer text, stamp timestamptz, review_note text, initial_revision text) RETURNS bytea
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH rows(section,seq,kind,room,details,reference) AS (
+        VALUES (1,1::bigint,'Reviewed contract cleaning',NULL,report#>>'{unit,propertyName}',report->>'id'),
+          (1,2,'Service contract',NULL,report#>>'{cleaning,title}',report#>>'{cleaning,contract}'),
+          (1,3,'Contracts revision',NULL,report#>>'{cleaning,document}',report#>>'{cleaning,source}'),
+          (1,4,'Contract PDF SHA-256',NULL,NULL,report#>>'{cleaning,documentSHA256}'),
+          (1,5,'Initial Field Service visit',NULL,report#>>'{visit,title}',initial_revision),
+          (1,6,'Reinspection accepted',NULL,review_note,reviewer||' · '||to_char(stamp AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
+        UNION ALL SELECT 2,n,'Room',i->>'room',i->>'note',i->>'completion'
+          FROM jsonb_array_elements(report->'items') WITH ORDINALITY items(i,n)
+        UNION ALL SELECT 3,n,'Returned for rework',v->>'room',v->>'instruction',v->>'requestedRevision'
+          FROM jsonb_array_elements(report->'revisits') WITH ORDINALITY visits(v,n) WHERE v->>'completedAt' IS NOT NULL
+        UNION ALL SELECT 4,n,'Corrected on Field Service visit',v->>'room',v->>'completion',v->>'acceptedRevision'
+          FROM jsonb_array_elements(report->'revisits') WITH ORDINALITY visits(v,n) WHERE v->>'completedAt' IS NOT NULL
+        UNION ALL SELECT 5,n,'Photo SHA-256',i->>'room',p->>'kind',p->>'digest'
+          FROM jsonb_array_elements(report->'photos') WITH ORDINALITY photos(p,n)
+          JOIN LATERAL jsonb_array_elements(report->'items') i ON i->>'id'=p->>'item'
+    ) SELECT convert_to(chr(65279)||'Type,Room,Details,Reference'||chr(13)||chr(10)||
+       string_agg(concat_ws(',',webos_turnover.move_in_csv_cell(kind),webos_turnover.move_in_csv_cell(room),
+       webos_turnover.move_in_csv_cell(details),webos_turnover.move_in_csv_cell(reference)),chr(13)||chr(10) ORDER BY section,seq)||chr(13)||chr(10),'UTF8')
+    FROM rows
+$$;
+
+CREATE FUNCTION webos_turnover.cleaning_accept(target uuid, request_id uuid, expected integer, review_note text) RETURNS integer
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE r webos_turnover.report; known webos_turnover.cleaning_review; initial bigint;
+    who text; signer text; stamp timestamptz; accepted integer; original bytea; initial_revision text;
+BEGIN
+    SELECT inspection.* INTO r FROM webos_turnover.report inspection JOIN webos_turnover.cleaning_contract c USING(assignment)
+      WHERE inspection.assignment=target FOR UPDATE OF inspection;
+    IF NOT FOUND OR r.manager IS DISTINCT FROM webos_teams.manager(r.business) THEN
+        RAISE EXCEPTION 'Supervising manager required' USING ERRCODE='42501'; END IF;
+    who:=r.manager;
+    SELECT * INTO known FROM webos_turnover.cleaning_review c WHERE c.assignment=target;
+    IF FOUND THEN
+      IF (known.request,known.note) IS DISTINCT FROM (request_id,review_note) THEN
+        RAISE EXCEPTION 'This cleaning report has already been accepted' USING ERRCODE='WF409'; END IF;
+      RETURN known.revision;
+    END IF;
+    IF r.stage<>'review' OR r.revision IS DISTINCT FROM expected OR
+      EXISTS(SELECT FROM webos_turnover.item i WHERE i.assignment=target AND NOT i.closed) OR
+      EXISTS(SELECT FROM webos_turnover.change_log l WHERE l.assignment=target AND l.action='return' AND NOT EXISTS(
+        SELECT FROM webos_turnover.revisit v JOIN webos_turnover.revisit_completion c ON c.visit=v.visit
+          WHERE (v.assignment,v.requested_revision,v.item)=(l.assignment,l.revision,l.item) AND v.cancelled_at IS NULL)) THEN
+       RAISE EXCEPTION 'Complete each returned room visit before accepting the reinspection' USING ERRCODE='WF409'; END IF;
+    SELECT receipt.accepted,f.token INTO initial,initial_revision FROM webos_field_service.visit_receipt receipt
+      JOIN webos_exchange.revision_info f ON f.revision=receipt.accepted
+      JOIN webos_files.revision signed ON (signed.subject,signed.id,signed.ordinal)=(f.subject,f.id,f.ordinal)
+      WHERE receipt.assignment=cleaning_accept.target AND signed.actor=r.worker;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Signed original Field Service visit required' USING ERRCODE='WF409'; END IF;
+    accepted:=webos_turnover.turnover_change(target,request_id,expected,jsonb_build_object('action','approve'),NULL);
+    SELECT l.recorded_at,a.username INTO STRICT stamp,signer FROM webos_turnover.change_log l
+      JOIN webos_identity.account a ON a.subject=l.actor WHERE (l.assignment,l.revision)=(target,accepted);
+    original:=webos_turnover.cleaning_csv(webos_turnover.open_report(target),signer,stamp,review_note,initial_revision);
+    INSERT INTO webos_files.content(bytes) VALUES(original) ON CONFLICT(digest) DO NOTHING;
+    INSERT INTO webos_turnover.cleaning_review VALUES(target,request_id,initial,accepted,review_note,who,stamp,encode(sha256(original),'hex'));
+    RETURN accepted;
+END $$;
+
+CREATE FUNCTION webos_turnover.cleaning_offer(target uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE r webos_turnover.report; contract webos_turnover.cleaning_contract; review webos_turnover.cleaning_review;
+    envelope uuid; report_key text:='cleaning/'||target::text; exhibit_key text; file_key text; file_digest text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO r FROM webos_turnover.report t WHERE t.assignment=target;
+    IF NOT FOUND OR r.manager IS DISTINCT FROM webos_teams.manager(r.business) THEN
+        RAISE EXCEPTION 'Supervising manager required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO review FROM webos_turnover.cleaning_review c WHERE c.assignment=target;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Finish the reinspection before sending' USING ERRCODE='WF409'; END IF;
+    SELECT d.offer INTO envelope FROM webos_turnover.cleaning_delivery d WHERE d.assignment=target;
+    IF FOUND THEN RETURN webos_exchange.receipt(envelope); END IF;
+    SELECT * INTO STRICT contract FROM webos_turnover.cleaning_contract c WHERE c.assignment=target;
+    PERFORM FROM webos_identity.account a WHERE a.subject=contract.client AND NOT a.disabled FOR SHARE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Client unavailable' USING ERRCODE='42501'; END IF;
+    exhibit_key:='cleaning-contract/'||target::text;
+    FOR file_key,file_digest IN SELECT * FROM (VALUES(report_key,review.digest),(exhibit_key,contract.document_digest)) AS parts(key,digest) LOOP
+        INSERT INTO webos_exchange.original VALUES(contract.source,file_key,file_digest) ON CONFLICT DO NOTHING;
+        IF NOT EXISTS(SELECT FROM webos_exchange.original o WHERE (o.source,o.key,o.digest)=(contract.source,file_key,file_digest)) THEN
+            RAISE EXCEPTION 'An accepted original cannot change' USING ERRCODE='WF409'; END IF;
+    END LOOP;
+    INSERT INTO webos_exchange.offer(channel,sender,recipient,request_id,origin,label)
+      VALUES('records',r.manager,contract.client,target,contract.source,left('Reviewed cleaning · '||btrim(r.unit_context->>'propertyName'),160)) RETURNING id INTO envelope;
+    INSERT INTO webos_exchange.payload(offer,pos,filename,source,original_key) VALUES
+      (envelope,1,'Reviewed cleaning '||target::text||'.csv',contract.source,report_key),
+      (envelope,2,contract.document_name,contract.source,exhibit_key);
+    INSERT INTO webos_turnover.cleaning_delivery VALUES(target,envelope);
+    RETURN webos_exchange.receipt(envelope);
+END $$;
+
+REVOKE ALL ON FUNCTION webos_turnover.open_report(uuid),webos_turnover.change(uuid,uuid,integer,jsonb,bytea),
+    webos_turnover.cleaning_options(uuid,uuid,text),webos_turnover.cleaning_bind(uuid,uuid,text,text,text,text,text),
+    webos_turnover.cleaning_csv(jsonb,text,timestamptz,text,text),webos_turnover.cleaning_accept(uuid,uuid,integer,text),
+    webos_turnover.cleaning_offer(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_turnover.open_report(uuid),webos_turnover.change(uuid,uuid,integer,jsonb,bytea),
+    webos_turnover.cleaning_options(uuid,uuid,text),webos_turnover.cleaning_bind(uuid,uuid,text,text,text,text,text),
+    webos_turnover.cleaning_accept(uuid,uuid,integer,text),webos_turnover.cleaning_offer(uuid) TO :"files_role";
+COMMIT;

@@ -1,10 +1,11 @@
 import {pending,enqueue,forget,dataURL} from './queue.mjs';
 import {pdf} from './report.mjs';
 import {moveInView} from './move-in.mjs';
+import {cleaningView} from './cleaning.mjs';
 
 const stages = {draft:'In progress',review:'In review',returned:'Correction requested',approved:'Approved'};
 const rooms = ['Kitchen','Bathroom','Bedroom','Hallway','Living room','Exterior'];
-const unitName = u => u.propertyName+' · Unit '+u.unitName;
+const unitName = u => u.kind==='contract-cleaning' ? u.propertyName : u.propertyName+' · Unit '+u.unitName;
 
 function element(tag,text,klass) {
   const el = document.createElement(tag);
@@ -66,6 +67,7 @@ export function mount(host) {
   }
   const moveIn=moveInView({host,content,element,block,controls,field,select,textField,button,message,request,valid,
     back:async()=>{message('');await refresh();}});
+  const cleaning=cleaningView({content,element,block,controls,field,select,textField,button,message,request,refresh,open});
   page.prepend(controls(button('Move-in condition',async()=>{message('');await moveIn.list();})));
   async function open(id) {
     const result = await request('open',{assignment:id});
@@ -90,9 +92,10 @@ export function mount(host) {
   function renderList() {
     content.replaceChildren(element('h1','Turnovers'));
     for(const row of list) content.append(block(element('h2',unitName(row.unit)),element('p',row.visit.title),
-      element('p',stages[row.stage],'turn-label'),button('Open turnover',()=>open(row.id),true)));
+      element('p',stages[row.stage],'turn-label'),button(row.unit.kind==='contract-cleaning'?'Open cleaning report':'Open turnover',()=>open(row.id),true)));
     for(const handoff of handoffs) content.append(handoffCard(handoff));
-    if(choices.length) content.append(button('Set up a turnover',setup,true));
+    if(choices.length) content.append(controls(button('Set up a turnover',setup,true),
+      button('Set up contract cleaning',()=>cleaning.setup(choices,renderList))));
     if(!list.length&&!choices.length&&!handoffs.length&&!outbox.length)content.append(element('p','No assigned turnovers.'));
     queuedControls();
     content.append(button('Refresh',refreshAction));
@@ -252,7 +255,8 @@ export function mount(host) {
   async function chooseRevisit(it,box) {
     const {entries}=await request('revisit-options',{assignment:report.id});
     if(!entries.length){
-      box.replaceChildren(element('p','Assign a second visit on this job to another worker in Field Service.'));
+      box.replaceChildren(element('p',report.cleaning?'Assign a second visit on this job in Field Service.':
+        'Assign a second visit on this job to another worker in Field Service.'));
       return;
     }
     const picker=select(entries.map(x=>[x.id,[x.date,x.start,x.username,x.title].filter(Boolean).join(' · ')]),'Assigned second visit');
@@ -330,9 +334,9 @@ export function mount(host) {
     for(const p of report.photos.filter(p=>p.item===it.id)) actions.append(button('View '+p.kind+' photo',()=>showPhoto(p,it,target)));
     if(editable)actions.append(button('Edit item',()=>editItem(it)),camera('after',()=>({item:it.id,room:it.room})));
     if(report.role==='manager'&&report.stage==='review')actions.append(button('Return item',()=>returnItem(it,target)));
-    if(report.role==='manager'){
-      if(report.stage==='returned'&&report.history.findLast(h=>h.action==='return')?.item===it.id&&
-          !visits.some(v=>!v.completedAt&&!v.cancelledAt))actions.append(button('Assign contractor revisit',()=>chooseRevisit(it,target)));
+    if(report.role==='manager'&&report.stage==='returned'&&report.history.findLast(h=>h.action==='return')?.item===it.id&&
+        !visits.some(v=>!v.completedAt&&!v.cancelledAt))actions.append(button('Assign contractor revisit',()=>chooseRevisit(it,target)));
+    if(report.role==='manager'&&!report.cleaning){
       const held=report.leasing.holds.some(h=>h.item===it.id&&!h.clearedAt);
       if(!report.leasing.release&&(held||!it.closed)){
         const title=held?'Clear leasing hold':'Hold leasing for this issue';
@@ -366,7 +370,7 @@ export function mount(host) {
   function renderReport() {
     const r=report,worker=r.role==='worker';
     const hasPending=outbox.some(q=>q.assignment===r.id);
-    const editable=worker&&['draft','returned'].includes(r.stage)&&!hasPending;
+    const editable=worker&&(r.stage==='draft'||r.stage==='returned'&&!r.cleaning)&&!hasPending;
     const nav=controls(button('Refresh',refreshAction));
     if(list.length+choices.length+handoffs.length>1)nav.append(button('All turnovers',async()=>{report=null;message('');await refresh(null);}));
     content.replaceChildren(block(element('h1',unitName(r.unit)),element('p',r.visit.title),element('p',stages[r.stage],'turn-status'),nav));
@@ -377,10 +381,13 @@ export function mount(host) {
     if(editable)content.append(captureBlock());
     for(const it of r.items)content.append(itemCard(it,editable));
     if(editable&&r.photos.length&&!r.revisits.some(v=>!v.completedAt&&!v.cancelledAt))content.append(button('Submit for review',async()=>{await change({action:'submit'});message('Sent to the manager.');},true));
-    if(!worker&&r.stage==='review')content.append(button('Approve report',async()=>{await change({action:'approve'});message('Report approved.');},true));
-    if(!worker&&r.stage==='approved')content.append(controls(button('Save PDF to Files',exportPdf,true),
-      button('Prepare move-in condition',()=>moveIn.prepare(r,async()=>open(r.id)))));
-    if(!worker)content.append(managerLeasing(r));
+    if(r.cleaning)content.append(cleaning.review(r));
+    else if(!worker){
+      if(r.stage==='review')content.append(button('Approve report',async()=>{await change({action:'approve'});message('Report approved.');},true));
+      if(r.stage==='approved')content.append(controls(button('Save PDF to Files',exportPdf,true),
+        button('Prepare move-in condition',()=>moveIn.prepare(r,async()=>open(r.id)))));
+      content.append(managerLeasing(r));
+    }
   }
   const online=()=>{if(valid()&&outbox.length)message('Back online. Retry your queued photo.');};
   window.addEventListener('online',online);
