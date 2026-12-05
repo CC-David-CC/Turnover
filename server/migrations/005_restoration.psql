@@ -181,7 +181,7 @@ BEGIN
             JOIN webos_field_service.visit_assignment s ON s.id=v.assignment
             LEFT JOIN webos_exchange.file_revision f ON f.revision=v.accepted
             LEFT JOIN LATERAL (SELECT value AS row FROM jsonb_array_elements(active)
-                WHERE value->>'assignment'=v.assignment::text LIMIT 1) av ON true WHERE v.loss=target),'[]'),
+                WHERE value->>'assignment'=v.assignment::text LIMIT 1) av ON true WHERE v.loss=l.id),'[]'),
         'tasks',coalesce((SELECT jsonb_agg(jsonb_build_object('id',t.id,'description',t.description,'opened',t.opened,
             'resolved',t.resolved) ORDER BY t.resolved IS NOT NULL,t.id) FROM webos_turnover.restoration_task t WHERE t.loss=target),'[]'),
         'review',(SELECT jsonb_build_object('by',a.username,'date',r.reviewed_at,'note',r.note,'revision',f.item::text||'.'||f.ordinal)
@@ -360,7 +360,7 @@ BEGIN
             WHERE v.loss=target AND v.accepted IS NOT NULL)
         OR EXISTS(SELECT FROM webos_turnover.restoration_task t WHERE t.loss=target AND t.resolved IS NULL)
         OR EXISTS(SELECT FROM webos_turnover.restoration_visit v JOIN webos_field_service.visit_assignment a
-            ON a.id=v.assignment WHERE v.loss=target AND v.accepted IS NULL
+            ON a.id=v.assignment WHERE v.loss=l.id AND v.accepted IS NULL
             AND a.revoked_at IS NULL AND a.expires_at>clock_timestamp()) THEN
         RAISE EXCEPTION 'Resolve outstanding work and finish all current restoration visits first' USING ERRCODE='WF409'; END IF;
     IF nonce IS NULL OR review_note IS NULL OR length(btrim(review_note)) NOT BETWEEN 1 AND 4000 THEN
