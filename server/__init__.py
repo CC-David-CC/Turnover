@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 from uuid import UUID
 
 from webos_storage.policy import Denied, exact, integer
@@ -30,6 +31,21 @@ def edition(project, value):
     return value
 
 
+def picture_bytes(encoded, mime):
+    if not isinstance(encoded, str) or len(encoded) > 4 * ((MAX_PHOTO + 2) // 3):
+        raise Denied('Choose a photo of at most 16 MiB')
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        raise Denied('Invalid photo encoding') from None
+    is_image = ((mime == 'image/jpeg' and data[:3] == b'\xff\xd8\xff')
+                or (mime == 'image/png' and data.startswith(b'\x89PNG\r\n\x1a\n'))
+                or (mime == 'image/webp' and data[:4] == b'RIFF' and data[8:12] == b'WEBP'))
+    if not is_image or len(data) > MAX_PHOTO:
+        raise Denied('Choose a JPEG, PNG or WebP photo of at most 16 MiB')
+    return data
+
+
 def mutation(request):
     cmd = request['command']
     if not isinstance(cmd, dict):
@@ -43,18 +59,7 @@ def mutation(request):
         exact(cmd, fields)
         if cmd['kind'] not in ('before', 'after'):
             raise Denied('Expected a before or after photo')
-        encoded = request['data']
-        if not isinstance(encoded, str) or len(encoded) > 4 * ((MAX_PHOTO + 2) // 3):
-            raise Denied('Choose a photo of at most 16 MiB')
-        try:
-            data = base64.b64decode(encoded, validate=True)
-        except ValueError:
-            raise Denied('Invalid photo encoding') from None
-        is_image = ((cmd['mime'] == 'image/jpeg' and data[:3] == b'\xff\xd8\xff')
-                    or (cmd['mime'] == 'image/png' and data.startswith(b'\x89PNG\r\n\x1a\n'))
-                    or (cmd['mime'] == 'image/webp' and data[:4] == b'RIFF' and data[8:12] == b'WEBP'))
-        if not is_image or len(data) > MAX_PHOTO:
-            raise Denied('Choose a JPEG, PNG or WebP photo of at most 16 MiB')
+        data = picture_bytes(request['data'], cmd['mime'])
     else:
         fields = {'issue': ('item','room','note'), 'edit': ('item','room','note','closed','completion'),
                   'submit': (), 'return': ('item','reason'), 'approve': (),
@@ -89,10 +94,91 @@ def mutation(request):
     return json.dumps(cmd, ensure_ascii=False), data
 
 
+MOVE_IN_OPERATIONS = {
+    'move-in-options': ('assignment',),
+    'move-in-start': ('record', 'assignment', 'expected', 'propertyRevision', 'lease', 'resident'),
+    'move-in-list': ('after',),
+    'move-in-open': ('record',),
+    'move-in-change': ('record', 'requestId', 'expected', 'command', 'data'),
+    'move-in-photo': ('record', 'photo'),
+    'move-in-original': ('record',),
+    'move-in-offer': ('record',),
+}
+
+
+def move_in_command(cmd, encoded):
+    action = cmd.get('action') if isinstance(cmd, dict) else None
+    operations = {'flag': ('room', 'note', 'mime'), 'submit': (), 'decide': ('exception', 'accepted', 'reason'),
+                  'manager-sign': (), 'resident-sign': ('sha256',)}
+    if not isinstance(action, str) or action not in operations:
+        raise Denied('Unknown move-in action')
+    exact(cmd, ('action', *operations[action]))
+    photo = None
+    if action == 'flag':
+        label(cmd['room'], 80)
+        label(cmd['note'], 2000)
+        if cmd['mime'] is not None or encoded is not None:
+            photo = picture_bytes(encoded, cmd['mime'])
+    elif encoded is not None:
+        raise Denied('Choose photos when adding an exception')
+    if action == 'decide':
+        key(cmd['exception'])
+        label(cmd['reason'], 1000)
+        if type(cmd['accepted']) is not bool:
+            raise Denied('Choose a decision for this exception')
+    if action == 'resident-sign' and (not isinstance(cmd['sha256'], str) or not re.fullmatch('[a-f0-9]{64}', cmd['sha256'])):
+        raise Denied('Review the exact condition record before signing')
+    return json.dumps(cmd, ensure_ascii=False), photo
+
+
+def move_in_request(store, principal, operation, request):
+    exact(request, ('resource', 'operation', *MOVE_IN_OPERATIONS[operation]))
+    record = key(request['record']) if 'record' in request else None
+    if operation == 'move-in-change':
+        cmd, photo = move_in_command(request['command'], request['data'])
+        fields = (record, key(request['requestId']), integer(request['expected'], 1, 2**31-1), cmd, photo)
+        with store.mutation(principal) as db:
+            revision, = db.execute('SELECT webos_turnover.move_in_change(%s,%s,%s,%s::jsonb,%s)', fields).fetchone()
+        return {'revision':revision}
+    if operation == 'move-in-start':
+        revision = label(request['propertyRevision'],56)
+        edition(key(revision.partition('.')[0]),revision)
+        resident = label(request['resident'],41)
+        if not resident.startswith('user:'):
+            raise Denied('Choose a resident account')
+        key(resident[5:])
+        lease = label(request['lease'],64)
+        expected = integer(request['expected'],1,2**31-1)
+        with store.mutation(principal) as db:
+            chosen, = db.execute('SELECT webos_turnover.move_in_start(%s,%s,%s,%s,%s,%s)',
+                                 (record,key(request['assignment']),expected,revision,lease,resident)).fetchone()
+        return {'id':str(chosen)}
+    if operation == 'move-in-offer':
+        with store.mutation(principal) as db:
+            return db.execute('SELECT webos_turnover.move_in_offer(%s)',(record,)).fetchone()[0]
+    with store.tree(principal) as db:
+        if operation == 'move-in-options':
+            return db.execute('SELECT webos_turnover.move_in_options(%s)',(key(request['assignment']),)).fetchone()[0]
+        if operation == 'move-in-list':
+            after = request['after']
+            rows = [r[0] for r in db.execute('SELECT * FROM webos_turnover.move_in_list(%s)',
+                                           (None if after is None else key(after),)).fetchall()]
+            return {'entries':rows[:50],'next':rows[49]['id'] if len(rows)>50 else None}
+        if operation == 'move-in-open':
+            return db.execute('SELECT webos_turnover.move_in_open(%s)',(record,)).fetchone()[0]
+        if operation == 'move-in-photo':
+            mime, photo = db.execute('SELECT * FROM webos_turnover.move_in_photo(%s,%s)',(record,key(request['photo']))).fetchone()
+            return {'mime':mime,'data':base64.b64encode(photo).decode('ascii')}
+        filename, checksum, data = db.execute('SELECT * FROM webos_turnover.move_in_original(%s)',(record,)).fetchone()
+        return {'name':filename,'sha256':checksum,'data':base64.b64encode(data).decode('ascii')}
+
+
 def dispatch(store, principal, request):
     if principal.kind != 'registered' or request.get('resource') != 'turnover':
         raise Denied('Sign in for assigned turnovers')
     operation = request.get('operation')
+    if isinstance(operation, str) and operation in MOVE_IN_OPERATIONS:
+        return move_in_request(store, principal, operation, request)
     commands = {
         'list': (), 'assignments': (), 'units': ('portfolio','edition'), 'handoffs': (), 'revisit-options': ('assignment',),
         'bind': ('assignment','portfolio','edition','book','unit'), 'open': ('assignment',),

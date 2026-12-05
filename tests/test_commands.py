@@ -2,7 +2,7 @@ import json
 import unittest
 from uuid import uuid4
 
-from server import mutation
+from server import move_in_command, mutation
 
 
 class TurnoverHandoffCommands(unittest.TestCase):
@@ -38,6 +38,21 @@ class TurnoverHandoffCommands(unittest.TestCase):
         for supplied in (dict(actor='manager'), dict(at='2026-12-04'), dict(assignment=str(uuid4()))):
             with self.subTest(supplied=supplied), self.assertRaises(ValueError):
                 self.parse(action='release', **supplied)
+
+    def test_resident_signs_the_exact_condition_digest(self):
+        command = {'action':'resident-sign', 'sha256':'a' * 64}
+        encoded, photo = move_in_command(command, None)
+        self.assertEqual(json.loads(encoded), command)
+        self.assertIsNone(photo)
+        for invalid in ({'action':'resident-sign'}, dict(command,sha256='invalid'), dict(command,actor='resident')):
+            with self.subTest(command=invalid), self.assertRaises(ValueError):
+                move_in_command(invalid, None)
+
+    def test_repair_exception_accepts_only_a_real_image_or_no_photo(self):
+        command = {'action':'flag','room':'Hallway','note':'Scraped floorboard','mime':None}
+        self.assertIsNone(move_in_command(command, None)[1])
+        with self.assertRaises(ValueError):
+            move_in_command(dict(command,mime='image/png'), 'bm90IGFuIGltYWdl')
 
 
 if __name__ == '__main__':

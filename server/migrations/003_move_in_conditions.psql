@@ -1,0 +1,319 @@
+BEGIN;
+
+CREATE TABLE webos_turnover.move_in (
+    id uuid PRIMARY KEY, inspection uuid NOT NULL REFERENCES webos_turnover.report,
+    manager text NOT NULL REFERENCES webos_identity.subject,
+    resident text NOT NULL REFERENCES webos_identity.subject CHECK (resident<>manager),
+    property_edition bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    portfolio uuid NOT NULL, book text NOT NULL, lease text NOT NULL, unit text NOT NULL,
+    baseline jsonb NOT NULL,
+    opened_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    revision integer NOT NULL DEFAULT 1,
+    stage text NOT NULL DEFAULT 'resident-review' CHECK(stage IN ('resident-review','manager-review','ready-to-sign','agreed')),
+    UNIQUE(manager,portfolio,book,lease,unit)
+);
+CREATE TABLE webos_turnover.move_in_exception (
+    record uuid REFERENCES webos_turnover.move_in, id uuid,
+    room text NOT NULL CHECK(char_length(btrim(room)) BETWEEN 1 AND 80),
+    note text NOT NULL CHECK(char_length(btrim(note)) BETWEEN 1 AND 2000),
+    photo text REFERENCES webos_files.content, mime text,
+    flagged_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    CHECK ((photo IS NULL)=(mime IS NULL) AND (mime IS NULL OR mime IN ('image/jpeg','image/png','image/webp'))),
+    PRIMARY KEY(record,id)
+);
+CREATE TABLE webos_turnover.move_in_decision (
+    record uuid, exception uuid, accepted boolean NOT NULL, reason text NOT NULL CHECK(char_length(btrim(reason)) BETWEEN 1 AND 1000),
+    decided_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(record,exception), FOREIGN KEY(record,exception) REFERENCES webos_turnover.move_in_exception(record,id)
+);
+CREATE TABLE webos_turnover.move_in_event (
+    record uuid REFERENCES webos_turnover.move_in, request uuid, revision integer NOT NULL,
+    actor text NOT NULL REFERENCES webos_identity.subject, action text NOT NULL, fingerprint bytea NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(record,request), UNIQUE(record,revision)
+);
+CREATE TABLE webos_turnover.move_in_terms (
+    record uuid PRIMARY KEY REFERENCES webos_turnover.move_in,
+    body jsonb NOT NULL, digest text NOT NULL CHECK(digest=encode(sha256(convert_to(body::text,'UTF8')),'hex')),
+    manager_name text NOT NULL, signed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_turnover.move_in_agreement (
+    record uuid PRIMARY KEY REFERENCES webos_turnover.move_in_terms,
+    resident_name text NOT NULL, signed_at timestamptz NOT NULL,
+    original text NOT NULL REFERENCES webos_files.content
+);
+CREATE TABLE webos_turnover.move_in_delivery (
+    record uuid PRIMARY KEY REFERENCES webos_turnover.move_in_agreement,
+    offer uuid NOT NULL UNIQUE REFERENCES webos_exchange.offer
+);
+ALTER TABLE webos_turnover.move_in ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_turnover.move_in_exception ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_turnover.move_in_decision ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_turnover.move_in_event ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_turnover.move_in_terms ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_turnover.move_in_agreement ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_turnover.move_in_delivery ENABLE ROW LEVEL SECURITY;
+CREATE INDEX move_in_resident ON webos_turnover.move_in(resident,id);
+
+CREATE FUNCTION webos_turnover.move_in_inspection(target uuid) RETURNS webos_turnover.report
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE inspection webos_turnover.report;
+BEGIN
+    SELECT r.* INTO inspection FROM webos_turnover.report r WHERE r.assignment=target AND r.stage='approved';
+    IF NOT FOUND OR inspection.manager IS DISTINCT FROM webos_teams.manager(inspection.business) THEN
+        RAISE EXCEPTION 'Choose an approved inspection for your unit' USING ERRCODE='42501'; END IF;
+    RETURN inspection;
+END $$;
+
+CREATE FUNCTION webos_turnover.move_in_options(target uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE inspection webos_turnover.report:=webos_turnover.move_in_inspection(target); property record; choices jsonb; residents jsonb;
+BEGIN
+    SELECT * INTO STRICT property FROM webos_property.open_project((inspection.unit_context->>'portfolio')::uuid,NULL);
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id',l.id,'number',coalesce(nullif(r.remainder->>'number',''),l.id),
+        'start',l.starts,'end',l.ends) ORDER BY l.starts,l.id),'[]') INTO choices
+    FROM webos_property.native_revision n JOIN webos_property.book b USING(snapshot)
+    JOIN webos_property.lease_space z ON z.book=b.book
+    JOIN webos_property.lease_terms l ON (l.book,l.id)=(b.book,z.lease)
+    JOIN webos_property.record r ON (r.book,r.collection,r.id)=(b.book,'leases',l.id)
+    WHERE (n.owner_subject,n.item,n.ordinal,b.local_id,z.unit)=
+        (inspection.manager,property.id,split_part(property.revision,'.',2)::bigint,inspection.unit_context->>'book',inspection.unit_context->>'unit')
+      AND NOT coalesce(l.draft,false) AND l.starts IS NOT NULL;
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username,a.subject),'[]') INTO residents
+    FROM webos_business.affiliation f JOIN webos_identity.account a ON a.subject=f.person
+    WHERE f.business=inspection.business AND f.relationship='resident' AND f.until_at IS NULL
+      AND NOT a.disabled AND a.subject<>inspection.manager;
+    RETURN jsonb_build_object('revision',property.revision,'leases',choices,'residents',residents);
+END $$;
+
+CREATE FUNCTION webos_turnover.move_in_start(record_id uuid, target uuid, expected integer, property_revision text, lease_id text, resident_id text)
+RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE inspection webos_turnover.report; prior webos_turnover.move_in; portfolio_id uuid; book_id text; unit_id text;
+    options jsonb; selected_lease jsonb; source bigint; base jsonb; opened uuid;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4857,hashtext(target::text));
+    PERFORM pg_advisory_xact_lock(4831,0);
+    inspection:=webos_turnover.move_in_inspection(target);
+    portfolio_id:=(inspection.unit_context->>'portfolio')::uuid;
+    book_id:=inspection.unit_context->>'book'; unit_id:=inspection.unit_context->>'unit';
+    SELECT c.* INTO prior FROM webos_turnover.move_in c
+      WHERE (c.manager,c.portfolio,c.book,c.lease,c.unit)=(inspection.manager,portfolio_id,book_id,lease_id,unit_id);
+    IF FOUND THEN
+        IF prior.inspection<>target OR prior.resident<>resident_id THEN
+          RAISE EXCEPTION 'This lease and unit already have a condition record' USING ERRCODE='WF409'; END IF;
+        RETURN prior.id;
+    END IF;
+    IF inspection.revision IS DISTINCT FROM expected THEN RAISE EXCEPTION 'Refresh the approved inspection' USING ERRCODE='WF409'; END IF;
+    options:=webos_turnover.move_in_options(target);
+    IF options->>'revision' IS DISTINCT FROM property_revision THEN
+        RAISE EXCEPTION 'Refresh the Property Management lease' USING ERRCODE='WF409'; END IF;
+    SELECT chosen INTO selected_lease FROM jsonb_array_elements(options->'leases') chosen WHERE chosen->>'id'=lease_id;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose a saved lease for this unit' USING ERRCODE='WF409'; END IF;
+    PERFORM FROM webos_business.affiliation f JOIN webos_identity.account a ON a.subject=f.person
+      WHERE (f.business,f.person,f.relationship)=(inspection.business,resident_id,'resident')
+        AND f.until_at IS NULL AND NOT a.disabled AND a.subject<>inspection.manager FOR SHARE OF f,a;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose a resident who accepted their invitation' USING ERRCODE='42501'; END IF;
+    source:=webos_exchange.reference(inspection.manager,portfolio_id,split_part(property_revision,'.',2)::bigint);
+    base:=webos_turnover.inspection_report(target);
+    base:=jsonb_build_object('inspection',target,'inspectionRevision',expected,'propertyRevision',property_revision,'lease',selected_lease,
+        'unit',inspection.unit_context,'items',base->'items','photos',base->'photos',
+        'approval',(SELECT jsonb_build_object('by',a.username,'at',l.recorded_at,'revision',l.revision)
+          FROM webos_turnover.change_log l JOIN webos_identity.account a ON a.subject=l.actor
+          WHERE l.assignment=target AND l.action='approve' ORDER BY l.revision DESC LIMIT 1));
+    INSERT INTO webos_turnover.move_in(id,inspection,manager,resident,property_edition,portfolio,book,lease,unit,baseline)
+      VALUES(record_id,target,inspection.manager,resident_id,source,portfolio_id,book_id,lease_id,unit_id,base) RETURNING id INTO opened;
+    RETURN opened;
+END $$;
+
+CREATE FUNCTION webos_turnover.move_in_visible(target uuid, who text) RETURNS text
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT CASE WHEN c.resident=who THEN 'resident' ELSE 'manager' END
+    FROM webos_turnover.move_in c JOIN webos_turnover.report i ON i.assignment=c.inspection
+    WHERE c.id=target AND (c.resident=who OR (c.manager=who AND EXISTS(SELECT FROM webos_teams.member m
+        WHERE (m.business,m.subject,m.role)=(i.business,who,'manager'))))
+$$;
+
+CREATE FUNCTION webos_turnover.move_in_list(after_id uuid) RETURNS SETOF jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    WITH actor AS MATERIALIZED (SELECT webos_files.actor_for('read') who)
+    SELECT jsonb_build_object('id',c.id,'stage',c.stage,'unit',c.baseline->'unit','lease',c.baseline->'lease','role',visible.role)
+    FROM actor JOIN webos_turnover.move_in c ON actor.who IN (c.resident,c.manager)
+    CROSS JOIN LATERAL webos_turnover.move_in_visible(c.id,actor.who) visible(role)
+    WHERE visible.role IS NOT NULL AND (after_id IS NULL OR c.id>after_id) ORDER BY c.id LIMIT 51
+$$;
+
+CREATE FUNCTION webos_turnover.move_in_exceptions(target uuid) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id',e.id,'room',e.room,'note',e.note,'flaggedAt',e.flagged_at,
+        'photo',e.photo,'mime',e.mime,'accepted',d.accepted,'reason',d.reason,'decidedAt',d.decided_at) ORDER BY e.flagged_at,e.id),'[]')
+    FROM webos_turnover.move_in_exception e LEFT JOIN webos_turnover.move_in_decision d ON (d.record,d.exception)=(e.record,e.id)
+    WHERE e.record=target
+$$;
+
+CREATE FUNCTION webos_turnover.move_in_open(target uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE role text:=webos_turnover.move_in_visible(target,webos_files.actor_for('read')); detail jsonb;
+BEGIN
+    IF role IS NULL THEN RAISE EXCEPTION 'Move-in record unavailable' USING ERRCODE='42501'; END IF;
+    SELECT jsonb_build_object('id',c.id,'role',role,'revision',c.revision,'stage',c.stage,'resident',u.username,
+        'baseline',c.baseline,'exceptions',coalesce(t.body->'exceptions',webos_turnover.move_in_exceptions(c.id)),
+        'termsSHA256',t.digest,'managerSignedAt',t.signed_at,'manager',coalesce(t.manager_name,m.username),
+        'residentSignedAt',a.signed_at,'recordSHA256',a.original,'delivery',d.offer)
+    INTO STRICT detail FROM webos_turnover.move_in c JOIN webos_identity.account u ON u.subject=c.resident
+    JOIN webos_identity.account m ON m.subject=c.manager
+    LEFT JOIN webos_turnover.move_in_terms t ON t.record=c.id LEFT JOIN webos_turnover.move_in_agreement a ON a.record=c.id
+    LEFT JOIN webos_turnover.move_in_delivery d ON d.record=c.id WHERE c.id=target;
+    RETURN detail;
+END $$;
+
+CREATE FUNCTION webos_turnover.move_in_csv_cell(value text) RETURNS text
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT '"'||replace(CASE WHEN value ~ '^[[:space:]]*[=+@-]' THEN ''''||value ELSE coalesce(value,'') END,'"','""')||'"'
+$$;
+
+CREATE FUNCTION webos_turnover.move_in_csv(target uuid, body jsonb, fingerprint text, manager_name text,
+    manager_at timestamptz, resident_name text, resident_at timestamptz) RETURNS bytea
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH rows(section,seq,kind,room,description,decision,note,image) AS (
+        VALUES (1,1::bigint,'Move-in condition',NULL,target::text,NULL,NULL,NULL),
+          (1,2,'Unit',NULL,concat_ws(' · ',body#>>'{baseline,unit,propertyName}',body#>>'{baseline,unit,unitName}'),NULL,NULL,NULL),
+          (1,3,'Lease',NULL,body#>>'{baseline,lease,number}',NULL,body#>>'{baseline,lease,id}',NULL),
+          (1,4,'Property Management revision',NULL,body#>>'{baseline,propertyRevision}',NULL,NULL,NULL),
+          (1,5,'Turnover inspection',NULL,body#>>'{baseline,inspection}',NULL,body#>>'{baseline,inspectionRevision}',NULL),
+          (1,6,'Inspection approved',NULL,body#>>'{baseline,approval,by}',NULL,body#>>'{baseline,approval,at}',NULL),
+          (1,7,'Signed terms SHA-256',NULL,fingerprint,NULL,NULL,NULL),
+          (1,8,'Manager agreed',NULL,manager_name,NULL,to_char(manager_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),NULL),
+          (1,9,'Resident agreed',NULL,resident_name,NULL,to_char(resident_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),NULL)
+        UNION ALL SELECT 2,n,'Inspection item',i->>'room',i->>'note',CASE WHEN (i->>'closed')::boolean THEN 'Complete' ELSE 'Open' END,i->>'completion',NULL
+          FROM jsonb_array_elements(body#>'{baseline,items}') WITH ORDINALITY it(i,n)
+        UNION ALL SELECT 3,n,'Inspection photo',NULL,p->>'id',p->>'kind',p->>'item',p->>'digest'
+          FROM jsonb_array_elements(body#>'{baseline,photos}') WITH ORDINALITY photos(p,n)
+        UNION ALL SELECT 4,n,'Resident exception',e->>'room',e->>'note',
+          CASE WHEN (e->>'accepted')::boolean THEN 'Accepted as pre-existing damage' ELSE 'Declined' END,e->>'reason',e->>'photo'
+          FROM jsonb_array_elements(body->'exceptions') WITH ORDINALITY exceptions(e,n)
+    ) SELECT convert_to(chr(65279)||'Type,Room,Description,Decision,Reference or note,Photo SHA-256'||chr(13)||chr(10)||
+        string_agg(concat_ws(',',webos_turnover.move_in_csv_cell(kind),webos_turnover.move_in_csv_cell(room),
+        webos_turnover.move_in_csv_cell(description),webos_turnover.move_in_csv_cell(decision),
+        webos_turnover.move_in_csv_cell(note),webos_turnover.move_in_csv_cell(image)),chr(13)||chr(10) ORDER BY section,seq)||chr(13)||chr(10),'UTF8')
+    FROM rows
+$$;
+
+CREATE FUNCTION webos_turnover.move_in_change(target uuid, request_id uuid, expected integer, cmd jsonb, picture bytea)
+RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('replace'); role text; c webos_turnover.move_in; prior webos_turnover.move_in_event;
+    action text:=cmd->>'action'; next_stage text; photo_hash text:=encode(sha256(picture),'hex');
+    fingerprint bytea:=sha256(convert_to(cmd::text||'/'||coalesce(photo_hash,''),'UTF8'));
+    terms jsonb; proposed webos_turnover.move_in_terms; signer text; stamp timestamptz; original_body bytea; edition integer;
+BEGIN
+    role:=webos_turnover.move_in_visible(target,who);
+    IF role IS NULL THEN RAISE EXCEPTION 'Move-in record unavailable' USING ERRCODE='42501'; END IF;
+    SELECT m.* INTO STRICT c FROM webos_turnover.move_in m WHERE m.id=target FOR UPDATE;
+    IF role='manager' THEN
+        PERFORM webos_teams.manager(r.business) FROM webos_turnover.report r WHERE r.assignment=c.inspection;
+    END IF;
+    SELECT l.* INTO prior FROM webos_turnover.move_in_event l WHERE (l.record,l.request)=(target,request_id);
+    IF FOUND THEN
+        IF (prior.actor,prior.fingerprint) IS DISTINCT FROM (who,fingerprint) THEN
+            RAISE EXCEPTION 'Request already used' USING ERRCODE='WF409'; END IF;
+        RETURN prior.revision;
+    END IF;
+    IF c.revision IS DISTINCT FROM expected THEN RAISE EXCEPTION 'Refresh the condition record' USING ERRCODE='WF409'; END IF;
+    next_stage:=c.stage;
+    IF role='resident' AND c.stage='resident-review' AND action='flag' THEN
+        IF picture IS NOT NULL AND octet_length(picture) NOT BETWEEN 1 AND 16777216 THEN
+            RAISE EXCEPTION 'Photo is too large' USING ERRCODE='22023'; END IF;
+        IF photo_hash IS NOT NULL THEN INSERT INTO webos_files.content(bytes) VALUES(picture) ON CONFLICT(digest) DO NOTHING; END IF;
+        INSERT INTO webos_turnover.move_in_exception(record,id,room,note,photo,mime)
+          VALUES(target,request_id,cmd->>'room',cmd->>'note',photo_hash,cmd->>'mime');
+    ELSIF role='resident' AND c.stage='resident-review' AND action='submit' THEN
+        next_stage:='manager-review';
+    ELSIF role='manager' AND c.stage='manager-review' AND action='decide' THEN
+        INSERT INTO webos_turnover.move_in_decision(record,exception,accepted,reason)
+          VALUES(target,(cmd->>'exception')::uuid,(cmd->>'accepted')::boolean,cmd->>'reason');
+    ELSIF role='manager' AND c.stage='manager-review' AND action='manager-sign' THEN
+        IF EXISTS(SELECT FROM webos_turnover.move_in_exception e LEFT JOIN webos_turnover.move_in_decision d
+            ON (d.record,d.exception)=(e.record,e.id) WHERE e.record=target AND d.record IS NULL) THEN
+            RAISE EXCEPTION 'Review every exception before signing' USING ERRCODE='WF409'; END IF;
+        SELECT a.username INTO STRICT signer FROM webos_identity.account a WHERE a.subject=who;
+        terms:=jsonb_build_object('record',target,'manager',c.manager,'resident',c.resident,'baseline',c.baseline,
+            'exceptions',webos_turnover.move_in_exceptions(target));
+        INSERT INTO webos_turnover.move_in_terms(record,body,digest,manager_name) VALUES(target,terms,
+            encode(sha256(convert_to(terms::text,'UTF8')),'hex'),signer);
+        next_stage:='ready-to-sign';
+    ELSIF role='resident' AND c.stage='ready-to-sign' AND action='resident-sign' THEN
+        SELECT t.* INTO STRICT proposed FROM webos_turnover.move_in_terms t WHERE t.record=target;
+        IF proposed.digest IS DISTINCT FROM cmd->>'sha256' THEN RAISE EXCEPTION 'Review the exact proposed condition before signing' USING ERRCODE='WF409'; END IF;
+        SELECT a.username INTO STRICT signer FROM webos_identity.account a WHERE a.subject=who;
+        stamp:=clock_timestamp();
+        original_body:=webos_turnover.move_in_csv(target,proposed.body,proposed.digest,proposed.manager_name,proposed.signed_at,signer,stamp);
+        INSERT INTO webos_files.content(bytes) VALUES(original_body) ON CONFLICT(digest) DO NOTHING;
+        INSERT INTO webos_turnover.move_in_agreement VALUES(target,signer,stamp,encode(sha256(original_body),'hex'));
+        next_stage:='agreed';
+    ELSE RAISE EXCEPTION 'This action is unavailable for the current condition record' USING ERRCODE='WF409'; END IF;
+    UPDATE webos_turnover.move_in m SET stage=next_stage,revision=m.revision+1 WHERE m.id=target RETURNING m.revision INTO edition;
+    INSERT INTO webos_turnover.move_in_event(record,request,revision,actor,action,fingerprint) VALUES(target,request_id,edition,who,action,fingerprint);
+    RETURN edition;
+END $$;
+
+CREATE FUNCTION webos_turnover.move_in_photo(target uuid, photo_id uuid) RETURNS TABLE(mime text,body bytea)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    IF webos_turnover.move_in_visible(target,webos_files.actor_for('read')) IS NULL THEN
+        RAISE EXCEPTION 'Move-in record unavailable' USING ERRCODE='42501'; END IF;
+    RETURN QUERY SELECT e.mime,b.bytes FROM webos_turnover.move_in_exception e JOIN webos_files.content b ON b.digest=e.photo
+        WHERE (e.record,e.id)=(target,photo_id)
+      UNION ALL SELECT p->>'mime',b.bytes FROM webos_turnover.move_in c
+        CROSS JOIN LATERAL jsonb_array_elements(c.baseline->'photos') p JOIN webos_files.content b ON b.digest=p->>'digest'
+        WHERE c.id=target AND p->>'id'=photo_id::text;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Photo unavailable' USING ERRCODE='WF404'; END IF;
+END $$;
+
+CREATE FUNCTION webos_turnover.move_in_filename(target uuid) RETURNS text
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$ SELECT 'Move-in condition '||target::text||'.csv' $$;
+
+CREATE FUNCTION webos_turnover.move_in_original(target uuid) RETURNS TABLE(filename text,digest text,body bytea)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    IF webos_turnover.move_in_visible(target,webos_files.actor_for('read')) IS NULL THEN
+        RAISE EXCEPTION 'Move-in record unavailable' USING ERRCODE='42501'; END IF;
+    RETURN QUERY SELECT webos_turnover.move_in_filename(target),a.original,b.bytes FROM webos_turnover.move_in_agreement a
+      JOIN webos_files.content b ON b.digest=a.original WHERE a.record=target;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Both parties must sign first' USING ERRCODE='WF409'; END IF;
+END $$;
+
+CREATE FUNCTION webos_turnover.move_in_offer(target uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE c webos_turnover.move_in; envelope uuid; checksum text; attachment text:='move-in/'||target::text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT m.* INTO c FROM webos_turnover.move_in m WHERE m.id=target;
+    IF NOT FOUND OR webos_turnover.move_in_visible(target,webos_files.actor_for('create')) IS DISTINCT FROM 'manager' THEN
+        RAISE EXCEPTION 'Only the property manager can offer this record' USING ERRCODE='42501'; END IF;
+    PERFORM webos_teams.manager(r.business) FROM webos_turnover.report r WHERE r.assignment=c.inspection;
+    SELECT d.offer INTO envelope FROM webos_turnover.move_in_delivery d WHERE d.record=target;
+    IF FOUND THEN RETURN webos_exchange.receipt(envelope); END IF;
+    SELECT a.original INTO checksum FROM webos_turnover.move_in_agreement a WHERE a.record=target;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Both parties must sign first' USING ERRCODE='WF409'; END IF;
+    PERFORM FROM webos_identity.account a WHERE a.subject=c.resident AND NOT a.disabled FOR SHARE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Resident unavailable' USING ERRCODE='42501'; END IF;
+    INSERT INTO webos_exchange.original VALUES(c.property_edition,attachment,checksum) ON CONFLICT DO NOTHING;
+    IF NOT EXISTS(SELECT FROM webos_exchange.original o WHERE (o.source,o.key,o.digest)=(c.property_edition,attachment,checksum)) THEN
+        RAISE EXCEPTION 'An accepted original cannot change' USING ERRCODE='WF409'; END IF;
+    INSERT INTO webos_exchange.offer(channel,sender,recipient,request_id,origin,label)
+      VALUES('records',c.manager,c.resident,target,c.property_edition,left('Move-in condition · '||
+        concat_ws(' · ',c.baseline#>>'{unit,propertyName}',c.baseline#>>'{unit,unitName}',c.baseline#>>'{lease,number}'),160)) RETURNING id INTO envelope;
+    INSERT INTO webos_exchange.payload(offer,pos,filename,source,original_key) VALUES(envelope,1,webos_turnover.move_in_filename(target),c.property_edition,attachment);
+    INSERT INTO webos_turnover.move_in_delivery VALUES(target,envelope);
+    RETURN webos_exchange.receipt(envelope);
+END $$;
+
+REVOKE ALL ON FUNCTION webos_turnover.move_in_inspection(uuid),webos_turnover.move_in_visible(uuid,text),
+    webos_turnover.move_in_exceptions(uuid),webos_turnover.move_in_csv_cell(text),
+    webos_turnover.move_in_csv(uuid,jsonb,text,text,timestamptz,text,timestamptz),webos_turnover.move_in_filename(uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION webos_turnover.move_in_options(uuid),webos_turnover.move_in_start(uuid,uuid,integer,text,text,text),
+    webos_turnover.move_in_list(uuid),webos_turnover.move_in_open(uuid),webos_turnover.move_in_change(uuid,uuid,integer,jsonb,bytea),
+    webos_turnover.move_in_photo(uuid,uuid),webos_turnover.move_in_original(uuid),webos_turnover.move_in_offer(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_turnover.move_in_options(uuid),webos_turnover.move_in_start(uuid,uuid,integer,text,text,text),
+    webos_turnover.move_in_list(uuid),webos_turnover.move_in_open(uuid),webos_turnover.move_in_change(uuid,uuid,integer,jsonb,bytea),
+    webos_turnover.move_in_photo(uuid,uuid),webos_turnover.move_in_original(uuid),webos_turnover.move_in_offer(uuid) TO :"files_role";
+COMMIT;

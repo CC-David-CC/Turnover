@@ -1,5 +1,6 @@
 import {pending,enqueue,forget,dataURL} from './queue.mjs';
 import {pdf} from './report.mjs';
+import {moveInView} from './move-in.mjs';
 
 const stages = {draft:'In progress',review:'In review',returned:'Correction requested',approved:'Approved'};
 const rooms = ['Kitchen','Bathroom','Bedroom','Hallway','Living room','Exterior'];
@@ -63,6 +64,9 @@ export function mount(host) {
     for (const [key,title] of values) el.add(new Option(title,key));
     if(value!==undefined)el.value=value;return el;
   }
+  const moveIn=moveInView({host,content,element,block,controls,field,select,textField,button,message,request,valid,
+    back:async()=>{message('');await refresh();}});
+  page.prepend(controls(button('Move-in condition',async()=>{message('');await moveIn.list();})));
   async function open(id) {
     const result = await request('open',{assignment:id});
     if (!valid()) return;
@@ -374,7 +378,8 @@ export function mount(host) {
     for(const it of r.items)content.append(itemCard(it,editable));
     if(editable&&r.photos.length&&!r.revisits.some(v=>!v.completedAt&&!v.cancelledAt))content.append(button('Submit for review',async()=>{await change({action:'submit'});message('Sent to the manager.');},true));
     if(!worker&&r.stage==='review')content.append(button('Approve report',async()=>{await change({action:'approve'});message('Report approved.');},true));
-    if(!worker&&r.stage==='approved')content.append(button('Save PDF to Files',exportPdf,true));
+    if(!worker&&r.stage==='approved')content.append(controls(button('Save PDF to Files',exportPdf,true),
+      button('Prepare move-in condition',()=>moveIn.prepare(r,async()=>open(r.id)))));
     if(!worker)content.append(managerLeasing(r));
   }
   const online=()=>{if(valid()&&outbox.length)message('Back online. Retry your queued photo.');};
