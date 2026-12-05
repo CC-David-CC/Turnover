@@ -294,7 +294,7 @@ CREATE FUNCTION webos_turnover.restoration_submit(target uuid,visit_id uuid,nonc
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE who text; visit webos_turnover.restoration_visit; l webos_turnover.restoration_loss;
     receipt jsonb; field_accept bigint;
-    fingerprint bytea:=sha256(convert_to(jsonb_build_array(expected,field_expected,observations,action_note,resolved_ids,new_tasks)::text,'UTF8'));
+    signed_digest bytea:=sha256(convert_to(jsonb_build_array(expected,field_expected,observations,action_note,resolved_ids,new_tasks)::text,'UTF8'));
 BEGIN
     PERFORM pg_advisory_xact_lock(4831,0);
     who:=webos_teams.actor('replace');
@@ -303,7 +303,7 @@ BEGIN
         RAISE EXCEPTION 'Assigned restoration visit required' USING ERRCODE='42501'; END IF;
     SELECT * INTO STRICT l FROM webos_turnover.restoration_loss WHERE id=target;
     IF visit.accepted IS NOT NULL THEN
-        IF (visit.request_id,visit.fingerprint) IS DISTINCT FROM (nonce,fingerprint) THEN
+        IF (visit.request_id,visit.fingerprint) IS DISTINCT FROM (nonce,signed_digest) THEN
             RAISE EXCEPTION 'This visit already has a signed report' USING ERRCODE='WF409'; END IF;
         PERFORM webos_field_service.complete_visit(l.business,visit_id,nonce,field_expected);
         RETURN webos_turnover.restoration_open(target);
@@ -330,7 +330,7 @@ BEGIN
     SELECT s.accepted INTO STRICT field_accept FROM webos_field_service.visit_receipt s
     JOIN webos_exchange.file_revision f ON f.revision=s.accepted
     WHERE (s.assignment,s.request_id)=(visit_id,nonce) AND f.item::text||'.'||f.ordinal=receipt->>'acceptedRevision';
-    UPDATE webos_turnover.restoration_visit SET request_id=nonce,fingerprint=restoration_submit.fingerprint,accepted=field_accept,
+    UPDATE webos_turnover.restoration_visit SET request_id=nonce,fingerprint=signed_digest,accepted=field_accept,
         readings=observations,actions=btrim(action_note),signed_at=clock_timestamp() WHERE assignment=visit_id;
     UPDATE webos_turnover.restoration_task SET resolved=visit_id WHERE loss=target AND id=ANY(resolved_ids);
     INSERT INTO webos_turnover.restoration_task(loss,opened,description)
