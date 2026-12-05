@@ -1,0 +1,477 @@
+BEGIN;
+
+CREATE TABLE webos_turnover.restoration_loss (
+    id uuid PRIMARY KEY,
+    manager text NOT NULL REFERENCES webos_identity.subject,
+    business uuid NOT NULL REFERENCES webos_teams.business,
+    recipient text NOT NULL REFERENCES webos_identity.subject,
+    source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    project uuid NOT NULL,
+    book text NOT NULL,
+    work_order text NOT NULL,
+    place text NOT NULL,
+    title text NOT NULL,
+    revision integer NOT NULL DEFAULT 1,
+    UNIQUE(manager,project,book,work_order)
+);
+CREATE TABLE webos_turnover.restoration_visit (
+    assignment uuid PRIMARY KEY REFERENCES webos_field_service.visit_assignment,
+    loss uuid NOT NULL REFERENCES webos_turnover.restoration_loss,
+    worker text NOT NULL REFERENCES webos_identity.subject,
+    day date NOT NULL,
+    scope text NOT NULL,
+    request_id uuid UNIQUE,
+    fingerprint bytea,
+    accepted bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    readings jsonb,
+    actions text,
+    signed_at timestamptz,
+    UNIQUE(loss,assignment)
+);
+CREATE TABLE webos_turnover.restoration_task (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    loss uuid NOT NULL REFERENCES webos_turnover.restoration_loss,
+    opened uuid NOT NULL,
+    resolved uuid,
+    description text NOT NULL,
+    FOREIGN KEY(loss,opened) REFERENCES webos_turnover.restoration_visit(loss,assignment),
+    FOREIGN KEY(loss,resolved) REFERENCES webos_turnover.restoration_visit(loss,assignment)
+);
+CREATE TABLE webos_turnover.restoration_photo (
+    id uuid PRIMARY KEY,
+    assignment uuid NOT NULL REFERENCES webos_turnover.restoration_visit,
+    mime text NOT NULL CHECK(mime IN ('image/jpeg','image/png','image/webp')),
+    digest text NOT NULL REFERENCES webos_files.content,
+    caption text NOT NULL,
+    captured_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_turnover.restoration_review (
+    loss uuid PRIMARY KEY REFERENCES webos_turnover.restoration_loss,
+    request_id uuid NOT NULL UNIQUE,
+    revision integer NOT NULL,
+    reviewer text NOT NULL REFERENCES webos_identity.subject,
+    accepted bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    note text NOT NULL,
+    reviewed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_turnover.restoration_delivery (
+    loss uuid REFERENCES webos_turnover.restoration_review,
+    sequence integer,
+    offer uuid NOT NULL UNIQUE REFERENCES webos_exchange.offer,
+    PRIMARY KEY(loss,sequence)
+);
+ALTER TABLE webos_turnover.restoration_loss ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_turnover.restoration_visit ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_turnover.restoration_task ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_turnover.restoration_photo ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_turnover.restoration_review ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_turnover.restoration_delivery ENABLE ROW LEVEL SECURITY;
+
+-- Resolve the work order and its place from the manager's exact accepted edition.
+CREATE FUNCTION webos_turnover.restoration_sources(project_id uuid,expected text) RETURNS SETOF jsonb
+LANGUAGE sql SET search_path=pg_catalog AS $$
+    WITH data AS MATERIALIZED (
+        SELECT convert_from(f.body,'UTF8')::jsonb doc FROM webos_property.open_project(project_id,expected) f
+    ), books AS (
+        SELECT 'main'::text AS key,doc->'collections' AS lists FROM data WHERE doc->>'format'='property-management-backup'
+        UNION ALL SELECT b->>'id',b#>'{backup,collections}' FROM data
+        CROSS JOIN LATERAL jsonb_array_elements(doc->'books') b WHERE doc->>'format'='property-management-portfolio'
+    )
+    SELECT jsonb_build_object('book',b.key,'job',j->>'id','title',j->>'title','number',j->'number',
+        'place',(p->>'name')||' · '||coalesce(u->>'name','Common areas'),'issue',j->>'description')
+    FROM books b
+    CROSS JOIN LATERAL jsonb_array_elements(b.lists->'workOrders') j
+    JOIN LATERAL jsonb_array_elements(b.lists->'properties') p ON p->>'id'=j->>'propertyId'
+    LEFT JOIN LATERAL jsonb_array_elements(b.lists->'units') u ON (u->>'id',u->>'propertyId')=(j->>'unitId',j->>'propertyId')
+    WHERE (nullif(j->>'unitId','') IS NULL OR u IS NOT NULL)
+      AND j->>'status' IN ('new','assigned','in-progress','waiting')
+    ORDER BY p->>'name',u->>'name',j->>'number',j->>'id'
+$$;
+
+CREATE FUNCTION webos_turnover.restoration_options(project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.actor('read');
+BEGIN
+    RETURN jsonb_build_object(
+      'businesses',coalesce((SELECT jsonb_agg(jsonb_build_object('id',b.id,'name',b.name))
+          FROM webos_teams.my_businesses() b WHERE b.role='manager'),'[]'),
+      'sources',coalesce((SELECT jsonb_agg(s) FROM webos_turnover.restoration_sources(project_id,expected) s
+          WHERE NOT EXISTS(SELECT FROM webos_turnover.restoration_loss l WHERE (l.manager,l.project,l.book,l.work_order)=
+            (who,project_id,s->>'book',s->>'job'))),'[]'));
+END $$;
+
+CREATE FUNCTION webos_turnover.restoration_start(target uuid,team uuid,project_id uuid,expected text,
+    book_id text,job text,owner_id text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; source_id bigint; item jsonb; l webos_turnover.restoration_loss;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_teams.manager(team);
+    SELECT * INTO l FROM webos_turnover.restoration_loss WHERE id=target;
+    IF FOUND THEN
+        IF (l.manager,l.business,l.project,l.book,l.work_order,l.recipient) IS DISTINCT FROM
+          (who,team,project_id,book_id,job,owner_id) THEN RAISE EXCEPTION 'Loss reference differs' USING ERRCODE='WF409'; END IF;
+        RETURN jsonb_build_object('id',target);
+    END IF;
+    source_id:=webos_exchange.catalog_reference('property-management/1-json-1',who,project_id,expected);
+    SELECT s INTO item FROM webos_turnover.restoration_sources(project_id,expected) s
+        WHERE (s->>'book',s->>'job')=(book_id,job);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose an open work order with an exact Property Management place' USING ERRCODE='WF409'; END IF;
+    PERFORM FROM webos_identity.account a WHERE a.subject=owner_id AND NOT a.disabled AND a.subject<>who FOR SHARE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose an available owner account' USING ERRCODE='42501'; END IF;
+    INSERT INTO webos_turnover.restoration_loss(id,manager,business,recipient,source,project,book,work_order,place,title)
+        VALUES(target,who,team,owner_id,source_id,project_id,book_id,job,item->>'place',item->>'title');
+    RETURN jsonb_build_object('id',target);
+END $$;
+
+CREATE FUNCTION webos_turnover.restoration_role(target uuid,who text) RETURNS text
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+BEGIN
+    IF EXISTS (SELECT FROM webos_turnover.restoration_loss l JOIN webos_teams.member m
+        ON (m.business,m.subject,m.role)=(l.business,who,'manager') WHERE l.id=target AND l.manager=who) THEN RETURN 'manager'; END IF;
+    IF EXISTS (SELECT FROM webos_turnover.restoration_visit v WHERE v.loss=target AND v.worker=who)
+      AND EXISTS (SELECT FROM webos_turnover.restoration_visit v
+        JOIN jsonb_array_elements(webos_field_service.my_visits()) active ON active->>'assignment'=v.assignment::text
+        WHERE v.loss=target AND v.worker=who) THEN RETURN 'crew'; END IF;
+    RAISE EXCEPTION 'Assigned crew or site manager required' USING ERRCODE='42501';
+END $$;
+
+CREATE FUNCTION webos_turnover.restoration_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.actor('read'); active jsonb:=webos_field_service.my_visits();
+BEGIN
+    RETURN jsonb_build_object(
+        'canManage',EXISTS(SELECT FROM webos_teams.my_businesses() WHERE role='manager'),
+        'losses',coalesce((SELECT jsonb_agg(jsonb_build_object('id',l.id,'title',l.title,'place',l.place,'closed',r.loss IS NOT NULL)
+            ORDER BY (r.loss IS NOT NULL),l.title,l.id) FROM webos_turnover.restoration_loss l
+            LEFT JOIN webos_turnover.restoration_review r ON r.loss=l.id
+            WHERE (l.manager=who AND EXISTS(SELECT FROM webos_teams.member m WHERE (m.business,m.subject,m.role)=(l.business,who,'manager')))
+                OR EXISTS(SELECT FROM webos_turnover.restoration_visit v JOIN jsonb_array_elements(active) current
+                    ON current->>'assignment'=v.assignment::text WHERE v.loss=l.id AND v.worker=who)),'[]'),
+        'assignments',coalesce((SELECT jsonb_agg(v.assignment)
+            FROM webos_turnover.restoration_visit v JOIN jsonb_array_elements(active) current
+              ON current->>'assignment'=v.assignment::text WHERE v.worker=who),'[]'));
+END $$;
+
+CREATE FUNCTION webos_turnover.restoration_open(target uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.actor('read'); role text:=webos_turnover.restoration_role(target,who);
+    active jsonb:='[]'; l webos_turnover.restoration_loss; source_row jsonb;
+BEGIN
+    SELECT * INTO STRICT l FROM webos_turnover.restoration_loss WHERE id=target;
+    IF role='crew' THEN active:=webos_field_service.my_visits(); END IF;
+    SELECT jsonb_build_object('revision',f.item::text||'.'||f.ordinal,'job',l.work_order,
+        'number',j->'number','issue',j->>'description')
+    INTO STRICT source_row FROM webos_exchange.file_revision f
+    JOIN LATERAL (SELECT webos_property.read_native(f.owner_subject,f.item,f.ordinal) AS doc) saved ON true
+    JOIN LATERAL (SELECT saved.doc#>webos_property.job_path(saved.doc,l.book,l.work_order) AS j) work ON true
+    WHERE f.revision=l.source;
+    RETURN jsonb_build_object('id',l.id,'title',l.title,'place',l.place,'role',role,'revision',l.revision,
+        'source',source_row,
+        'visits',coalesce((SELECT jsonb_agg(jsonb_build_object('id',v.assignment,'date',v.day,'scope',v.scope,
+            'worker',a.username,'signedAt',v.signed_at,'fieldRevision',f.item::text||'.'||f.ordinal,
+            'ownRevision',CASE WHEN v.worker=who AND v.accepted IS NULL THEN av.row->>'revision' END,
+            'retired',s.revoked_at IS NOT NULL OR s.expires_at<=clock_timestamp(),
+            'readings',v.readings,'actions',v.actions,'photos',coalesce((SELECT jsonb_agg(
+                jsonb_build_object('id',p.id,'caption',p.caption,'digest',p.digest) ORDER BY p.captured_at,p.id)
+                FROM webos_turnover.restoration_photo p WHERE p.assignment=v.assignment
+                  AND (v.signed_at IS NOT NULL OR v.worker=who)),'[]'))
+            ORDER BY v.day,coalesce(v.signed_at,'infinity'::timestamptz),v.assignment)
+            FROM webos_turnover.restoration_visit v JOIN webos_identity.account a ON a.subject=v.worker
+            JOIN webos_field_service.visit_assignment s ON s.id=v.assignment
+            LEFT JOIN webos_exchange.file_revision f ON f.revision=v.accepted
+            LEFT JOIN LATERAL (SELECT value AS row FROM jsonb_array_elements(active)
+                WHERE value->>'assignment'=v.assignment::text LIMIT 1) av ON true WHERE v.loss=target),'[]'),
+        'tasks',coalesce((SELECT jsonb_agg(jsonb_build_object('id',t.id,'description',t.description,'opened',t.opened,
+            'resolved',t.resolved) ORDER BY t.resolved IS NOT NULL,t.id) FROM webos_turnover.restoration_task t WHERE t.loss=target),'[]'),
+        'review',(SELECT jsonb_build_object('by',a.username,'date',r.reviewed_at,'note',r.note,'revision',f.item::text||'.'||f.ordinal)
+            FROM webos_turnover.restoration_review r JOIN webos_identity.account a ON a.subject=r.reviewer
+            JOIN webos_exchange.file_revision f ON f.revision=r.accepted WHERE r.loss=target),
+        'deliveries',coalesce((SELECT jsonb_agg(d.offer ORDER BY d.sequence)
+            FROM webos_turnover.restoration_delivery d WHERE d.loss=target AND role='manager'),'[]'));
+END $$;
+
+CREATE FUNCTION webos_turnover.restoration_choices(target uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.actor('read'); l webos_turnover.restoration_loss;
+BEGIN
+    SELECT * INTO l FROM webos_turnover.restoration_loss WHERE id=target AND manager=who;
+    IF NOT FOUND OR webos_turnover.restoration_role(target,who)<>'manager' THEN
+        RAISE EXCEPTION 'Site manager required' USING ERRCODE='42501'; END IF;
+    RETURN coalesce((SELECT jsonb_agg(a) FROM webos_turnover.field_assignments() a
+        WHERE a->>'business'=l.business::text AND NOT EXISTS(SELECT FROM webos_turnover.restoration_visit v WHERE v.assignment::text=a->>'id')
+        AND NOT EXISTS(SELECT FROM webos_turnover.report r WHERE r.assignment::text=a->>'id')
+        AND NOT EXISTS(SELECT FROM webos_turnover.revisit r WHERE r.visit::text=a->>'id' AND r.cancelled_at IS NULL)
+        AND NOT EXISTS(SELECT FROM webos_property.vacant_check c WHERE c.visit::text=a->>'id')),'[]');
+END $$;
+
+CREATE FUNCTION webos_turnover.restoration_assign(target uuid,visit_id uuid,work_scope text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; active jsonb; prior webos_turnover.restoration_visit;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4857,hashtext(visit_id::text));
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_teams.actor('replace');
+    IF webos_turnover.restoration_role(target,who)<>'manager' THEN RAISE EXCEPTION 'Site manager required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_turnover.restoration_visit WHERE assignment=visit_id;
+    IF FOUND THEN
+        IF (prior.loss,prior.scope) IS DISTINCT FROM (target,work_scope) THEN
+            RAISE EXCEPTION 'Visit belongs to another loss or scope' USING ERRCODE='WF409'; END IF;
+        RETURN jsonb_build_object('visit',visit_id);
+    END IF;
+    IF EXISTS(SELECT FROM webos_turnover.restoration_review WHERE loss=target) THEN
+        RAISE EXCEPTION 'Restoration closeout is signed' USING ERRCODE='WF409'; END IF;
+    SELECT v INTO active FROM jsonb_array_elements(webos_turnover.restoration_choices(target)) v WHERE v->>'id'=visit_id::text;
+    IF NOT FOUND OR work_scope IS NULL OR length(work_scope) NOT BETWEEN 1 AND 200 THEN
+        RAISE EXCEPTION 'Choose a current signed Field Service visit and name its work' USING ERRCODE='WF409'; END IF;
+    INSERT INTO webos_turnover.restoration_visit(assignment,loss,worker,day,scope)
+        VALUES(visit_id,target,active->>'worker',(active->>'date')::date,work_scope);
+    UPDATE webos_turnover.restoration_loss SET revision=revision+1 WHERE id=target;
+    RETURN jsonb_build_object('visit',visit_id);
+END $$;
+
+CREATE OR REPLACE FUNCTION webos_turnover.assignments() RETURNS SETOF jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT a FROM webos_turnover.field_assignments() a
+    WHERE NOT EXISTS(SELECT FROM webos_turnover.revisit v WHERE v.visit=(a->>'id')::uuid)
+        AND NOT EXISTS(SELECT FROM webos_turnover.restoration_visit v WHERE v.assignment=(a->>'id')::uuid)
+$$;
+
+CREATE FUNCTION webos_turnover.reject_reserved_restoration_visit() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+BEGIN
+    IF EXISTS(SELECT FROM webos_turnover.restoration_visit v WHERE v.assignment=NEW.visit) THEN
+        RAISE EXCEPTION 'Visit is already assigned to a restoration loss' USING ERRCODE='WF409'; END IF;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER reject_vacant_restoration_visit BEFORE INSERT ON webos_property.vacant_check
+    FOR EACH ROW EXECUTE FUNCTION webos_turnover.reject_reserved_restoration_visit();
+
+CREATE FUNCTION webos_turnover.restoration_capture(target uuid,visit_id uuid,photo_id uuid,mime_type text,caption_text text,picture bytea)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; visit webos_turnover.restoration_visit; prior webos_turnover.restoration_photo;
+    digest_text text:=encode(sha256(picture),'hex');
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_teams.actor('replace');
+    SELECT * INTO visit FROM webos_turnover.restoration_visit v WHERE (v.loss,v.assignment,v.worker)=(target,visit_id,who);
+    IF NOT FOUND OR webos_turnover.restoration_role(target,who)<>'crew' OR NOT EXISTS(
+        SELECT FROM jsonb_array_elements(webos_field_service.my_visits()) v WHERE v->>'assignment'=visit_id::text
+    ) THEN RAISE EXCEPTION 'Assigned restoration visit required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_turnover.restoration_photo WHERE id=photo_id;
+    IF FOUND THEN
+        IF (prior.assignment,prior.digest,prior.mime,prior.caption) IS DISTINCT FROM (visit_id,digest_text,mime_type,caption_text) THEN
+            RAISE EXCEPTION 'Photo receipt differs' USING ERRCODE='WF409'; END IF;
+        RETURN jsonb_build_object('id',photo_id,'sha256',digest_text);
+    END IF;
+    IF visit.accepted IS NOT NULL OR EXISTS(SELECT FROM webos_turnover.restoration_review WHERE loss=target) THEN
+        RAISE EXCEPTION 'This restoration visit is already signed' USING ERRCODE='WF409'; END IF;
+    IF caption_text IS NULL OR length(btrim(caption_text)) NOT BETWEEN 1 AND 200 OR octet_length(picture) NOT BETWEEN 4 AND 16777216
+        OR mime_type NOT IN ('image/jpeg','image/png','image/webp') THEN
+        RAISE EXCEPTION 'A bounded original photo and caption are required' USING ERRCODE='22023'; END IF;
+    IF (SELECT count(*) FROM webos_turnover.restoration_photo WHERE assignment=visit_id)>=12 THEN
+        RAISE EXCEPTION 'This visit already has twelve original photos' USING ERRCODE='WF409'; END IF;
+    INSERT INTO webos_files.content(bytes) VALUES(picture) ON CONFLICT DO NOTHING;
+    INSERT INTO webos_turnover.restoration_photo(id,assignment,mime,digest,caption)
+        VALUES(photo_id,visit_id,mime_type,digest_text,caption_text);
+    RETURN jsonb_build_object('id',photo_id,'sha256',digest_text);
+END $$;
+
+CREATE FUNCTION webos_turnover.restoration_photo_bytes(target uuid,photo_id uuid) RETURNS TABLE(mime text,body bytea)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.actor('read');
+BEGIN
+    PERFORM webos_turnover.restoration_role(target,who);
+    RETURN QUERY SELECT p.mime,c.bytes FROM webos_turnover.restoration_visit v
+        JOIN webos_turnover.restoration_photo p ON p.assignment=v.assignment JOIN webos_files.content c ON c.digest=p.digest
+        WHERE v.loss=target AND p.id=photo_id AND (v.accepted IS NOT NULL OR v.worker=who);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Restoration photo unavailable' USING ERRCODE='WF404'; END IF;
+END $$;
+
+CREATE FUNCTION webos_turnover.restoration_submit(target uuid,visit_id uuid,nonce uuid,expected integer,field_expected text,
+    observations jsonb,action_note text,resolved_ids uuid[],new_tasks text[]) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; visit webos_turnover.restoration_visit; l webos_turnover.restoration_loss;
+    receipt jsonb; field_accept bigint;
+    fingerprint bytea:=sha256(convert_to(jsonb_build_array(expected,field_expected,observations,action_note,resolved_ids,new_tasks)::text,'UTF8'));
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_teams.actor('replace');
+    SELECT * INTO visit FROM webos_turnover.restoration_visit v WHERE (v.loss,v.assignment,v.worker)=(target,visit_id,who);
+    IF NOT FOUND OR webos_turnover.restoration_role(target,who)<>'crew' THEN
+        RAISE EXCEPTION 'Assigned restoration visit required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO STRICT l FROM webos_turnover.restoration_loss WHERE id=target;
+    IF visit.accepted IS NOT NULL THEN
+        IF (visit.request_id,visit.fingerprint) IS DISTINCT FROM (nonce,fingerprint) THEN
+            RAISE EXCEPTION 'This visit already has a signed report' USING ERRCODE='WF409'; END IF;
+        PERFORM webos_field_service.complete_visit(l.business,visit_id,nonce,field_expected);
+        RETURN webos_turnover.restoration_open(target);
+    END IF;
+    IF l.revision IS DISTINCT FROM expected OR EXISTS(SELECT FROM webos_turnover.restoration_review WHERE loss=target) THEN
+        RAISE EXCEPTION 'Review the current loss and outstanding work before signing' USING ERRCODE='WF409'; END IF;
+    IF nonce IS NULL OR field_expected IS NULL OR jsonb_typeof(observations) IS DISTINCT FROM 'array'
+        OR NOT (jsonb_array_length(observations) BETWEEN 1 AND 50)
+        OR action_note IS NULL OR length(btrim(action_note)) NOT BETWEEN 1 AND 4000
+        OR resolved_ids IS NULL OR cardinality(resolved_ids)>50 OR new_tasks IS NULL OR cardinality(new_tasks)>20
+        OR EXISTS(SELECT FROM unnest(new_tasks) t WHERE t IS NULL OR length(btrim(t)) NOT BETWEEN 1 AND 200)
+        OR EXISTS(SELECT FROM jsonb_array_elements(observations) value WHERE jsonb_typeof(value) IS DISTINCT FROM 'object'
+            OR coalesce(length(btrim(value->>'area')),0) NOT BETWEEN 1 AND 100
+            OR coalesce(length(btrim(value->>'material')),0) NOT BETWEEN 1 AND 100
+            OR CASE WHEN jsonb_typeof(value->'percent')='number' THEN (value->>'percent')::numeric NOT BETWEEN 0 AND 100
+                    ELSE true END) THEN
+        RAISE EXCEPTION 'Record documented readings, actions and any remaining work' USING ERRCODE='22023'; END IF;
+    IF NOT EXISTS(SELECT FROM webos_turnover.restoration_photo WHERE assignment=visit_id) THEN
+        RAISE EXCEPTION 'Attach at least one original photo for this visit' USING ERRCODE='22023'; END IF;
+    IF (SELECT count(*) FROM webos_turnover.restoration_task t WHERE t.loss=target AND t.resolved IS NULL AND t.id=ANY(resolved_ids))
+        IS DISTINCT FROM cardinality(resolved_ids)::bigint THEN
+        RAISE EXCEPTION 'The outstanding work list changed. Review it before signing.' USING ERRCODE='WF409'; END IF;
+    receipt:=webos_field_service.complete_visit(l.business,visit_id,nonce,field_expected);
+    SELECT s.accepted INTO STRICT field_accept FROM webos_field_service.visit_receipt s
+    JOIN webos_exchange.file_revision f ON f.revision=s.accepted
+    WHERE (s.assignment,s.request_id)=(visit_id,nonce) AND f.item::text||'.'||f.ordinal=receipt->>'acceptedRevision';
+    UPDATE webos_turnover.restoration_visit SET request_id=nonce,fingerprint=restoration_submit.fingerprint,accepted=field_accept,
+        readings=observations,actions=btrim(action_note),signed_at=clock_timestamp() WHERE assignment=visit_id;
+    UPDATE webos_turnover.restoration_task SET resolved=visit_id WHERE loss=target AND id=ANY(resolved_ids);
+    INSERT INTO webos_turnover.restoration_task(loss,opened,description)
+        SELECT target,visit_id,btrim(task) FROM unnest(new_tasks) task;
+    UPDATE webos_turnover.restoration_loss SET revision=revision+1 WHERE id=target;
+    RETURN webos_turnover.restoration_open(target);
+END $$;
+
+CREATE FUNCTION webos_turnover.restoration_close(target uuid,nonce uuid,expected integer,review_note text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; l webos_turnover.restoration_loss; prior webos_turnover.restoration_review;
+    source webos_exchange.file_revision; entry webos_property.current_work_book; spec webos_files.project_codec;
+    doc jsonb; original jsonb; task jsonb; destination text[]; packed bytea; byte_count bigint; next_edition bigint;
+    stamp timestamptz; close_reference bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_teams.actor('replace');
+    IF webos_turnover.restoration_role(target,who)<>'manager' THEN RAISE EXCEPTION 'Site manager required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_turnover.restoration_review WHERE loss=target;
+    IF FOUND THEN
+        IF (prior.request_id,prior.revision,prior.note) IS DISTINCT FROM (nonce,expected+1,review_note) THEN
+            RAISE EXCEPTION 'This loss already has a signed closeout' USING ERRCODE='WF409'; END IF;
+        RETURN webos_turnover.restoration_open(target);
+    END IF;
+    SELECT * INTO STRICT l FROM webos_turnover.restoration_loss WHERE id=target;
+    IF l.revision IS DISTINCT FROM expected OR NOT EXISTS(SELECT FROM webos_turnover.restoration_visit v
+            WHERE v.loss=target AND v.accepted IS NOT NULL)
+        OR EXISTS(SELECT FROM webos_turnover.restoration_task t WHERE t.loss=target AND t.resolved IS NULL)
+        OR EXISTS(SELECT FROM webos_turnover.restoration_visit v JOIN webos_field_service.visit_assignment a
+            ON a.id=v.assignment WHERE v.loss=target AND v.accepted IS NULL
+            AND a.revoked_at IS NULL AND a.expires_at>clock_timestamp()) THEN
+        RAISE EXCEPTION 'Resolve outstanding work and finish all current restoration visits first' USING ERRCODE='WF409'; END IF;
+    IF nonce IS NULL OR review_note IS NULL OR length(btrim(review_note)) NOT BETWEEN 1 AND 4000 THEN
+        RAISE EXCEPTION 'Record the closeout decision' USING ERRCODE='22023'; END IF;
+    PERFORM webos_files.require_app_project('property-management/1-json-1','replace');
+    entry:=webos_property.vacant_entry(who,l.project);
+    SELECT * INTO STRICT source FROM webos_exchange.file_revision f WHERE f.revision=l.source;
+    original:=webos_property.read_native(source.owner_subject,source.item,source.ordinal);
+    original:=original#>webos_property.job_path(original,l.book,l.work_order);
+    doc:=webos_property.work_document(entry);
+    destination:=webos_property.job_path(doc,l.book,l.work_order);
+    task:=doc#>destination;
+    IF (task->>'propertyId',nullif(task->>'unitId','')) IS DISTINCT FROM (original->>'propertyId',nullif(original->>'unitId',''))
+        OR coalesce(task->>'status','') NOT IN ('new','assigned','in-progress','waiting')
+        OR task->>'repairTicket' IS NOT NULL THEN
+        RAISE EXCEPTION 'Resolve changes to the original Property Management work order before signing closeout' USING ERRCODE='WF409'; END IF;
+    stamp:=clock_timestamp();
+    task:=task||jsonb_build_object('status','completed','completedOn',(stamp AT TIME ZONE 'UTC')::date,
+        'updatedAt',webos_field_service.completion_stamp(stamp),'restorationLoss',target,'restorationDecision',review_note);
+    next_edition:=entry.ordinal+1;
+    SELECT * INTO STRICT spec FROM webos_files.project_codec WHERE codec='property-management/1-json-1';
+    packed:=webos_files.write_generated(spec,entry.subject,entry.id,next_edition,jsonb_set(doc,destination,task,false));
+    byte_count:=octet_length(packed);
+    IF byte_count>33554432 THEN RAISE EXCEPTION 'Property Management project exceeds 32 MiB' USING ERRCODE='22023'; END IF;
+    PERFORM webos_files.check_quota(entry.subject,byte_count-entry.size,0);
+    INSERT INTO webos_files.revision(subject,id,ordinal,digest,actor,accepted_at,codec,export_size)
+        VALUES(entry.subject,entry.id,next_edition,encode(sha256(packed),'hex'),who,stamp,spec.codec,byte_count);
+    close_reference:=webos_exchange.reference(entry.subject,entry.id,next_edition);
+    UPDATE webos_turnover.restoration_loss SET revision=revision+1 WHERE id=target;
+    INSERT INTO webos_turnover.restoration_review(loss,request_id,revision,reviewer,note,accepted)
+        VALUES(target,nonce,expected+1,who,review_note,close_reference);
+    RETURN webos_turnover.restoration_open(target);
+END $$;
+
+CREATE FUNCTION webos_turnover.restoration_report(report jsonb) RETURNS bytea
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH visits AS (
+        SELECT v,n FROM jsonb_array_elements(report->'visits') WITH ORDINALITY AS ordered(v,n)
+        WHERE v->>'signedAt' IS NOT NULL
+    ), lines AS (
+        SELECT 0::bigint AS section,0::bigint AS line,ARRAY['Property work order',report->>'place',report#>>'{source,number}',
+            report#>>'{source,issue}','',report#>>'{source,revision}'] AS cells
+        UNION ALL SELECT n,0,ARRAY['Crew actions',v->>'date',v->>'scope',v->>'actions',v->>'worker',v->>'fieldRevision'] FROM visits
+        UNION ALL SELECT n,10+x,ARRAY['Moisture reading',v->>'date',r->>'area',(r->>'material')||' · '||(r->>'percent')||'%',
+            v->>'worker',v->>'fieldRevision'] FROM visits
+            CROSS JOIN LATERAL jsonb_array_elements(v->'readings') WITH ORDINALITY AS logged(r,x)
+        UNION ALL SELECT n,100+x,ARRAY['Original photo',v->>'date',p->>'caption',p->>'digest',v->>'worker',v->>'fieldRevision'] FROM visits
+            CROSS JOIN LATERAL jsonb_array_elements(v->'photos') WITH ORDINALITY AS captured(p,x)
+        UNION ALL SELECT 2147483646,task.n,ARRAY['Resolved work',resolved.v->>'date',t->>'description',
+            'Raised on '||(opened.v->>'date'),resolved.v->>'worker',resolved.v->>'fieldRevision']
+            FROM jsonb_array_elements(report->'tasks') WITH ORDINALITY task(t,n)
+            JOIN visits opened ON opened.v->>'id'=task.t->>'opened' JOIN visits resolved ON resolved.v->>'id'=task.t->>'resolved'
+        UNION ALL SELECT 2147483647,0,ARRAY['Signed closeout',report#>>'{review,date}',report->>'title',report#>>'{review,note}',
+            report#>>'{review,by}',report#>>'{review,revision}']
+    )
+    SELECT convert_to('Record,Date or place,Work or area,Observation,Recorded by,Revision'||E'\r\n'||
+        string_agg(row.text,E'\r\n' ORDER BY section,line)||E'\r\n','UTF8')
+    FROM lines CROSS JOIN LATERAL (SELECT string_agg(webos_turnover.move_in_csv_cell(value),',' ORDER BY pos)
+        FROM unnest(cells) WITH ORDINALITY AS column_cells(value,pos)) AS row(text)
+$$;
+
+CREATE FUNCTION webos_turnover.restoration_offer(target uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; l webos_turnover.restoration_loss; envelope uuid; entry record; position integer:=1; batch integer:=1;
+    body bytea; digest_text text; report_key text:='restoration-report/'||target; photo_key text; close_reference bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_teams.actor('replace');
+    IF webos_turnover.restoration_role(target,who)<>'manager' THEN RAISE EXCEPTION 'Site manager required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO STRICT l FROM webos_turnover.restoration_loss WHERE id=target;
+    SELECT accepted INTO close_reference FROM webos_turnover.restoration_review WHERE loss=target;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Sign the restoration closeout before sending' USING ERRCODE='WF409'; END IF;
+    IF NOT EXISTS(SELECT FROM webos_turnover.restoration_delivery WHERE loss=target) THEN
+        PERFORM FROM webos_identity.account a WHERE a.subject=l.recipient AND NOT a.disabled FOR SHARE;
+        IF NOT FOUND THEN RAISE EXCEPTION 'Owner account unavailable' USING ERRCODE='42501'; END IF;
+        body:=webos_turnover.restoration_report(webos_turnover.restoration_open(target));
+        digest_text:=encode(sha256(body),'hex');
+        INSERT INTO webos_files.content(bytes) VALUES(body) ON CONFLICT DO NOTHING;
+        INSERT INTO webos_exchange.original VALUES(close_reference,report_key,digest_text);
+        INSERT INTO webos_exchange.offer(channel,sender,recipient,request_id,origin,label)
+            VALUES('records',who,l.recipient,gen_random_uuid(),close_reference,btrim(left('Restoration closeout · '||l.place,160)))
+            RETURNING id INTO envelope;
+        INSERT INTO webos_turnover.restoration_delivery VALUES(target,batch,envelope);
+        INSERT INTO webos_exchange.payload(offer,pos,filename,source,original_key)
+            VALUES(envelope,position,'Restoration closeout '||left(target::text,8)||'.csv',close_reference,report_key);
+        FOR entry IN SELECT p.*,v.accepted,v.day FROM webos_turnover.restoration_photo p JOIN webos_turnover.restoration_visit v
+            ON v.assignment=p.assignment WHERE v.loss=target AND v.accepted IS NOT NULL ORDER BY v.day,v.signed_at,p.captured_at,p.id LOOP
+            IF position=16 THEN
+                batch:=batch+1;
+                position:=0;
+                INSERT INTO webos_exchange.offer(channel,sender,recipient,request_id,origin,label)
+                    VALUES('records',who,l.recipient,gen_random_uuid(),close_reference,btrim(left('Restoration photos '||batch||' · '||l.place,160)))
+                    RETURNING id INTO envelope;
+                INSERT INTO webos_turnover.restoration_delivery VALUES(target,batch,envelope);
+            END IF;
+            position:=position+1;
+            photo_key:='restoration-photo/'||entry.id;
+            INSERT INTO webos_exchange.original VALUES(entry.accepted,photo_key,entry.digest);
+            INSERT INTO webos_exchange.payload(offer,pos,filename,source,original_key) VALUES(envelope,position,
+                'Restoration photo '||entry.day||' '||entry.id||CASE entry.mime WHEN 'image/jpeg' THEN '.jpg'
+                    WHEN 'image/png' THEN '.png' ELSE '.webp' END,entry.accepted,photo_key);
+        END LOOP;
+    END IF;
+    RETURN (SELECT jsonb_agg(webos_exchange.receipt(d.offer) ORDER BY d.sequence)
+        FROM webos_turnover.restoration_delivery d WHERE d.loss=target);
+END $$;
+
+GRANT EXECUTE ON FUNCTION webos_turnover.restoration_options(uuid,text),webos_turnover.restoration_start(uuid,uuid,uuid,text,text,text,text),
+    webos_turnover.restoration_list(),webos_turnover.restoration_open(uuid),webos_turnover.restoration_choices(uuid),
+    webos_turnover.restoration_assign(uuid,uuid,text),webos_turnover.restoration_capture(uuid,uuid,uuid,text,text,bytea),
+    webos_turnover.restoration_photo_bytes(uuid,uuid),webos_turnover.restoration_submit(uuid,uuid,uuid,integer,text,jsonb,text,uuid[],text[]),
+    webos_turnover.restoration_close(uuid,uuid,integer,text),webos_turnover.restoration_offer(uuid) TO :"files_role";
+COMMIT;

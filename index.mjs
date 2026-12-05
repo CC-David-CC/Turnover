@@ -2,6 +2,7 @@ import {pending,enqueue,forget,dataURL} from './queue.mjs';
 import {pdf} from './report.mjs';
 import {moveInView} from './move-in.mjs';
 import {cleaningView} from './cleaning.mjs';
+import {restorationView} from './restoration.mjs';
 
 const stages = {draft:'In progress',review:'In review',returned:'Correction requested',approved:'Approved'};
 const rooms = ['Kitchen','Bathroom','Bedroom','Hallway','Living room','Exterior'];
@@ -68,7 +69,10 @@ export function mount(host) {
   const moveIn=moveInView({host,content,element,block,controls,field,select,textField,button,message,request,valid,
     back:async()=>{message('');await refresh();}});
   const cleaning=cleaningView({content,element,block,controls,field,select,textField,button,message,request,refresh,open});
-  page.prepend(controls(button('Move-in condition',async()=>{message('');await moveIn.list();})));
+  const restoration=restorationView({content,element,block,controls,field,select,textField,button,message,request,
+    back:async()=>{message('');await refresh();}});
+  page.prepend(controls(button('Move-in condition',async()=>{message('');await moveIn.list();}),
+    button('Restoration',async()=>{message('');await restoration.list();})));
   async function open(id) {
     const result = await request('open',{assignment:id});
     if (!valid()) return;

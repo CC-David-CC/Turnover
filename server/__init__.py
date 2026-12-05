@@ -111,6 +111,19 @@ CLEANING_OPERATIONS = {
     'cleaning-accept': ('assignment', 'requestId', 'expected', 'note'),
     'cleaning-offer': ('assignment',),
 }
+RESTORATION_OPERATIONS = {
+    'restoration-list': (),
+    'restoration-options': ('project','revision'),
+    'restoration-start': ('loss','business','project','revision','book','job','owner'),
+    'restoration-open': ('loss',),
+    'restoration-choices': ('loss',),
+    'restoration-assign': ('loss','visit','scope'),
+    'restoration-capture': ('loss','visit','photo','mime','caption','data'),
+    'restoration-photo': ('loss','photo'),
+    'restoration-submit': ('loss','visit','requestId','expected','fieldRevision','readings','actions','resolved','outstanding'),
+    'restoration-close': ('loss','requestId','expected','note'),
+    'restoration-offer': ('loss',),
+}
 
 
 def move_in_command(cmd, encoded):
@@ -210,6 +223,69 @@ def cleaning_request(store, principal, operation, request):
         return {'revision':accepted}
 
 
+def restoration_readings(items):
+    if not isinstance(items, list) or not 1 <= len(items) <= 50:
+        raise Denied('Record at least one moisture reading')
+    result = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise Denied('Expected an area, material and moisture percentage')
+        exact(item, ('area','material','percent'))
+        percent = item['percent']
+        if type(percent) not in (int, float) or not 0 <= percent <= 100:
+            raise Denied('Moisture readings must be between zero and 100 percent')
+        result.append({'area':label(item['area'],100).strip(), 'material':label(item['material'],100).strip(),
+                       'percent':percent})
+    return json.dumps(result, ensure_ascii=False)
+
+
+def restoration_request(store, principal, op, request):
+    exact(request, ('resource','operation',*RESTORATION_OPERATIONS[op]))
+    args = (key(request['loss']),) if 'loss' in request else ()
+    if op in ('restoration-options','restoration-start'):
+        project = key(request['project'])
+        revision = edition(project, request['revision'])
+        if op == 'restoration-options':
+            args = (project,revision)
+        else:
+            owner = label(request['owner'],41)
+            if not owner.startswith('user:'):
+                raise Denied('Choose the property owner’s WebOS account')
+            key(owner[5:])
+            args += (key(request['business']),project,revision,label(request['book'],128),label(request['job'],128),owner)
+    if 'visit' in request:
+        args += (key(request['visit']),)
+    if op == 'restoration-assign':
+        args += (label(request['scope'],200).strip(),)
+    elif op == 'restoration-capture':
+        args += (key(request['photo']),request['mime'],label(request['caption'],200).strip(),
+                 picture_bytes(request['data'],request['mime']))
+    elif op == 'restoration-photo':
+        with store.tree(principal) as db:
+            mime, data = db.execute('SELECT * FROM webos_turnover.restoration_photo_bytes(%s,%s)',
+                                    (*args,key(request['photo']))).fetchone()
+            return {'mime':mime,'data':base64.b64encode(data).decode('ascii')}
+    elif op in ('restoration-submit','restoration-close'):
+        args += (key(request['requestId']),integer(request['expected'],1,2**31-1))
+        if op == 'restoration-submit':
+            resolved, outstanding = request['resolved'], request['outstanding']
+            if not isinstance(resolved,list) or len(resolved)>50 or not isinstance(outstanding,list) or len(outstanding)>20:
+                raise Denied('Expected the work completed and still outstanding')
+            field_revision = request['fieldRevision']
+            if not isinstance(field_revision,str) or '.' not in field_revision:
+                raise Denied('Expected a signed Field Service revision')
+            edition(key(field_revision.split('.',1)[0]),field_revision)
+            args += (field_revision,restoration_readings(request['readings']),label(request['actions'],4000).strip(),
+                     [UUID(key(k)) for k in resolved],[label(t,200).strip() for t in outstanding])
+        else:
+            args += (label(request['note'],4000).strip(),)
+    function = op.replace('-', '_')
+    parameters = ','.join(['%s']*len(args))
+    access = store.tree if op in ('restoration-list','restoration-options','restoration-open','restoration-choices') else store.mutation
+    with access(principal) as db:
+        return db.execute(f'SELECT webos_turnover.{function}({parameters})',args).fetchone()[0]
+
+
 def dispatch(store, principal, request):
     if principal.kind != 'registered' or request.get('resource') != 'turnover':
         raise Denied('Sign in for assigned turnovers')
@@ -218,6 +294,8 @@ def dispatch(store, principal, request):
         return move_in_request(store, principal, operation, request)
     if isinstance(operation, str) and operation in CLEANING_OPERATIONS:
         return cleaning_request(store, principal, operation, request)
+    if isinstance(operation, str) and operation in RESTORATION_OPERATIONS:
+        return restoration_request(store, principal, operation, request)
     commands = {
         'list': (), 'assignments': (), 'units': ('portfolio','edition'), 'handoffs': (), 'revisit-options': ('assignment',),
         'bind': ('assignment','portfolio','edition','book','unit'), 'open': ('assignment',),
