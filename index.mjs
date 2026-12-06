@@ -369,6 +369,7 @@ export function mount(host) {
       const existing=await c.files.read(path).catch(()=>null);
       if(!existing||existing.sha256!==sha)throw err;
     }
+    await request('register-approved-pdf',{assignment:current.id,revision:current.revision,path,sha256:sha});
     if(valid()&&c.valid())message('Saved to Files · '+path);
   }
   function renderReport() {

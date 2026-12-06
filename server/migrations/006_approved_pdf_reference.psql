@@ -1,0 +1,70 @@
+BEGIN;
+
+CREATE TABLE webos_turnover.approved_pdf (
+    assignment uuid REFERENCES webos_turnover.report,
+    report_revision integer CHECK(report_revision>0),
+    owner_subject text NOT NULL,
+    item uuid NOT NULL,
+    ordinal bigint NOT NULL,
+    digest text NOT NULL REFERENCES webos_files.content,
+    PRIMARY KEY(assignment,report_revision),
+    FOREIGN KEY(owner_subject,item,ordinal) REFERENCES webos_files.revision(subject,id,ordinal)
+);
+ALTER TABLE webos_turnover.approved_pdf ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON webos_turnover.approved_pdf FROM PUBLIC;
+
+CREATE FUNCTION webos_turnover.register_approved_pdf(wanted uuid,edition integer,names text[],checksum text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.actor('replace'); r webos_turnover.report; f record; previous webos_turnover.approved_pdf;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO r FROM webos_turnover.report WHERE assignment=wanted AND manager=who;
+    IF NOT FOUND OR r.stage<>'approved' OR NOT EXISTS(SELECT FROM webos_turnover.visible() v
+        WHERE (v.assignment,v.role)=(wanted,'manager')) THEN
+        RAISE EXCEPTION 'Open the approved Turnover as its manager' USING ERRCODE='42501';
+    END IF;
+    IF r.revision<>edition THEN RAISE EXCEPTION 'Reopen the approved report' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO STRICT f FROM webos_files.file_info(names);
+    IF f.digest IS DISTINCT FROM checksum OR NOT EXISTS(SELECT FROM webos_files.content c
+        WHERE c.digest=f.digest AND substring(c.bytes FROM 1 FOR 5)=convert_to('%PDF-','UTF8')) THEN
+        RAISE EXCEPTION 'Save the exact approved PDF in My files' USING ERRCODE='WF409';
+    END IF;
+    SELECT * INTO previous FROM webos_turnover.approved_pdf p
+    WHERE (p.assignment,p.report_revision)=(wanted,edition);
+    IF FOUND THEN
+        IF (previous.owner_subject,previous.item,previous.ordinal,previous.digest) IS DISTINCT FROM
+           (who,f.id,f.ordinal,f.digest) THEN
+            RAISE EXCEPTION 'This approved report already links its saved PDF' USING ERRCODE='WF409';
+        END IF;
+    ELSE
+        INSERT INTO webos_turnover.approved_pdf(assignment,report_revision,owner_subject,item,ordinal,digest)
+            VALUES(wanted,edition,who,f.id,f.ordinal,f.digest);
+    END IF;
+    RETURN jsonb_build_object('sha256',f.digest,'revision',f.id::text||'.'||f.ordinal);
+END
+$$;
+
+CREATE FUNCTION webos_turnover.approved_pdf_file(wanted uuid) RETURNS jsonb
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+    WITH RECURSIVE exact_file AS (
+        SELECT p.owner_subject,p.item,p.digest,p.ordinal
+        FROM webos_turnover.approved_pdf p JOIN webos_turnover.report r ON r.assignment=p.assignment
+        JOIN webos_turnover.visible() v ON (v.assignment,v.role)=(p.assignment,'manager')
+        JOIN webos_files.current_entry f ON (f.subject,f.id,f.ordinal,f.digest)=(p.owner_subject,p.item,p.ordinal,p.digest)
+        WHERE p.assignment=wanted AND r.stage='approved' AND p.report_revision=r.revision
+    ), tree(id,parent,names) AS (
+        SELECT l.id,l.parent,ARRAY[l.name] FROM exact_file e JOIN webos_files.location l
+            ON (l.subject,l.id)=(e.owner_subject,e.item)
+        UNION ALL
+        SELECT l.id,l.parent,l.name||tree.names FROM tree JOIN webos_files.location l ON l.id=tree.parent
+             JOIN exact_file e ON l.subject=e.owner_subject
+    )
+    SELECT jsonb_build_object('path',array_to_string(tree.names,'/'),'sha256',e.digest,'revision',e.item::text||'.'||e.ordinal)
+    FROM exact_file e,tree WHERE tree.parent IS NULL;
+$$;
+
+REVOKE ALL ON FUNCTION webos_turnover.register_approved_pdf(uuid,integer,text[],text),
+    webos_turnover.approved_pdf_file(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_turnover.register_approved_pdf(uuid,integer,text[],text) TO :"files_role";
+
+COMMIT;

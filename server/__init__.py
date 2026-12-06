@@ -5,7 +5,7 @@ import json
 import re
 from uuid import UUID
 
-from webos_storage.policy import Denied, exact, integer
+from webos_storage.policy import Denied, exact, integer, parts
 
 MAX_PHOTO = 16 * 1024 * 1024
 
@@ -296,6 +296,17 @@ def dispatch(store, principal, request):
         return cleaning_request(store, principal, operation, request)
     if isinstance(operation, str) and operation in RESTORATION_OPERATIONS:
         return restoration_request(store, principal, operation, request)
+    if operation == 'register-approved-pdf':
+        exact(request, ('resource', 'operation', 'assignment', 'revision', 'path', 'sha256'))
+        checksum = request['sha256']
+        if not isinstance(checksum, str) or not re.fullmatch(r'[a-f0-9]{64}', checksum):
+            raise Denied('Expected the saved PDF checksum')
+        path = list(parts(request['path']))
+        if not path or not path[-1].lower().endswith('.pdf'):
+            raise Denied('Choose the approved PDF')
+        with store.mutation(principal) as db:
+            return db.execute('SELECT webos_turnover.register_approved_pdf(%s,%s,%s::text[],%s)',
+                (key(request['assignment']), integer(request['revision'], 1, 2**31 - 1), path, checksum)).fetchone()[0]
     commands = {
         'list': (), 'assignments': (), 'units': ('portfolio','edition'), 'handoffs': (), 'revisit-options': ('assignment',),
         'bind': ('assignment','portfolio','edition','book','unit'), 'open': ('assignment',),
