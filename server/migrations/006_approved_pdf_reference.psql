@@ -16,6 +16,8 @@ REVOKE ALL ON webos_turnover.approved_pdf FROM PUBLIC;
 CREATE FUNCTION webos_turnover.register_approved_pdf(wanted uuid,edition integer,names text[],checksum text) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE who text:=webos_teams.actor('replace'); r webos_turnover.report; f record; previous webos_turnover.approved_pdf;
+    approval_edition integer; original_names text[]; saved_edition integer:=edition;
+    suffix text:=' - Turnover '||left(wanted::text,8)||' r'||edition||'.pdf';
 BEGIN
     PERFORM pg_advisory_xact_lock(4831,0);
     SELECT * INTO r FROM webos_turnover.report WHERE assignment=wanted AND manager=who;
@@ -23,14 +25,30 @@ BEGIN
         WHERE (v.assignment,v.role)=(wanted,'manager')) THEN
         RAISE EXCEPTION 'Open the approved Turnover as its manager' USING ERRCODE='42501';
     END IF;
-    IF r.revision<>edition THEN RAISE EXCEPTION 'Reopen the approved report' USING ERRCODE='WF409'; END IF;
+    SELECT max(l.revision) INTO approval_edition FROM webos_turnover.change_log l
+    WHERE l.assignment=wanted AND l.action='approve';
+    IF r.revision<>edition OR approval_edition IS NULL OR cardinality(names)<>2 OR names[1]<>'Documents'
+        OR right(names[2],length(suffix)) IS DISTINCT FROM suffix THEN
+        RAISE EXCEPTION 'Reopen the approved report' USING ERRCODE='WF409';
+    END IF;
     SELECT * INTO STRICT f FROM webos_files.file_info(names);
     IF f.digest IS DISTINCT FROM checksum OR NOT EXISTS(SELECT FROM webos_files.content c
         WHERE c.digest=f.digest AND substring(c.bytes FROM 1 FOR 5)=convert_to('%PDF-','UTF8')) THEN
         RAISE EXCEPTION 'Save the exact approved PDF in My files' USING ERRCODE='WF409';
     END IF;
+    IF approval_edition<>edition THEN
+        original_names:=ARRAY[names[1],regexp_replace(names[2],' r[0-9]+\.pdf$',' r'||approval_edition||'.pdf')];
+        BEGIN
+            SELECT original.* INTO STRICT f FROM webos_files.file_info(original_names) original
+            JOIN webos_files.content c ON c.digest=original.digest
+            WHERE substring(c.bytes FROM 1 FOR 5)=convert_to('%PDF-','UTF8');
+            saved_edition:=approval_edition;
+        EXCEPTION WHEN SQLSTATE 'WF404' OR NO_DATA_FOUND THEN
+            SELECT * INTO STRICT f FROM webos_files.file_info(names);
+        END;
+    END IF;
     SELECT * INTO previous FROM webos_turnover.approved_pdf p
-    WHERE (p.assignment,p.report_revision)=(wanted,edition);
+    WHERE (p.assignment,p.report_revision)=(wanted,saved_edition);
     IF FOUND THEN
         IF (previous.owner_subject,previous.item,previous.ordinal,previous.digest) IS DISTINCT FROM
            (who,f.id,f.ordinal,f.digest) THEN
@@ -38,7 +56,7 @@ BEGIN
         END IF;
     ELSE
         INSERT INTO webos_turnover.approved_pdf(assignment,report_revision,owner_subject,item,ordinal,digest)
-            VALUES(wanted,edition,who,f.id,f.ordinal,f.digest);
+            VALUES(wanted,saved_edition,who,f.id,f.ordinal,f.digest);
     END IF;
     RETURN jsonb_build_object('sha256',f.digest,'revision',f.id::text||'.'||f.ordinal);
 END
@@ -51,7 +69,8 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
         FROM webos_turnover.approved_pdf p JOIN webos_turnover.report r ON r.assignment=p.assignment
         JOIN webos_turnover.visible() v ON (v.assignment,v.role)=(p.assignment,'manager')
         JOIN webos_files.current_entry f ON (f.subject,f.id,f.ordinal,f.digest)=(p.owner_subject,p.item,p.ordinal,p.digest)
-        WHERE p.assignment=wanted AND r.stage='approved' AND p.report_revision=r.revision
+        WHERE p.assignment=wanted AND r.stage='approved'
+        ORDER BY p.report_revision LIMIT 1
     ), tree(id,parent,names) AS (
         SELECT l.id,l.parent,ARRAY[l.name] FROM exact_file e JOIN webos_files.location l
             ON (l.subject,l.id)=(e.owner_subject,e.item)

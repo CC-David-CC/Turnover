@@ -1,0 +1,33 @@
+BEGIN;
+
+CREATE OR REPLACE FUNCTION webos_turnover.field_assignments() RETURNS SETOF jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+    WITH viewer AS MATERIALIZED (SELECT webos_teams.actor('read') who),
+    assigned AS MATERIALIZED (
+        SELECT a.id,a.business,a.worker,a.schedule_digest,t.owner_subject,t.item,t.branch,t.job,t.visit,
+            worker.username
+        FROM viewer JOIN webos_field_service.visit_target t ON t.owner_subject=viewer.who
+        JOIN webos_field_service.visit_assignment a ON a.target=t.id
+        JOIN webos_identity.account worker ON worker.subject=a.worker AND NOT worker.disabled
+        JOIN webos_teams.member m ON (m.business,m.subject,m.role)=(a.business,viewer.who,'manager')
+        WHERE a.revoked_at IS NULL AND a.expires_at>clock_timestamp()
+          AND webos_files.app_available_to('field-service',viewer.who)
+    ), projects AS MATERIALIZED (
+        SELECT e.subject,e.id,e.ordinal,webos_field_service.read_fields(e.subject,e.id,e.ordinal) AS document
+        FROM (SELECT DISTINCT owner_subject,item FROM assigned) wanted
+        JOIN webos_files.current_app_project e ON (e.subject,e.id)=(wanted.owner_subject,wanted.item)
+        WHERE e.codec='field-service/1-json-1'
+    ), visits AS MATERIALIZED (
+        SELECT e.subject,e.id,e.ordinal,v.*
+        FROM projects e CROSS JOIN LATERAL webos_field_service.saved_visits(e.document) v
+        WHERE v.ready
+    )
+    SELECT jsonb_build_object('id',a.id,'business',a.business,'worker',a.worker,'project',v.id,
+        'revision',v.id::text||'.'||v.ordinal,'branch',a.branch,'job',a.job,'visit',a.visit,
+        'title',v.title,'date',v.scheduled,'start',v.started,'workerName',a.username)
+    FROM assigned a JOIN visits v ON (v.subject,v.id,v.branch,v.job,v.visit,v.schedule_digest)=
+        (a.owner_subject,a.item,a.branch,a.job,a.visit,a.schedule_digest)
+    ORDER BY v.scheduled,v.title,a.id;
+$$;
+
+COMMIT;
