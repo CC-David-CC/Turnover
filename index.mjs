@@ -27,6 +27,7 @@ export function mount(host) {
   let list = [], choices = [], handoffs = [], outbox = [], report = null, draftRoom = '', busy = false, dead = false;
   let lastCommand = null;
   const valid = () => !dead && !host.signal.aborted && subject && subject === host.storage.signedInSubject();
+  const reconnect='Queued on this phone. Retry when connected.';
   function message(text,error=false) {
     if (!valid()) return;
     status.setAttribute('role',error?'alert':'status'); status.textContent = text;
@@ -38,17 +39,67 @@ export function mount(host) {
     if (!valid() || !c.valid()) throw Error('This session ended.');
     return result;
   }
+  // Only the worker's current item is an unsaved draft. A successfully queued
+  // photo belongs to the account outbox and survives closing this window.
+  const initial=new WeakMap();
+  const value=field=>field.type==='checkbox'?field.checked:field.value;
+  function trackItem(...fields) {
+    const state=element('span',undefined,'turn-draft');state.setAttribute('role','status');
+    function update() {
+      const text=fields.some(field=>initial.get(field)!==value(field))?'Unsaved item':'';
+      if(text===state.textContent)return;
+      state.textContent=text;
+      if(text&&status.getAttribute('role')==='status')message('');
+    }
+    for(const field of fields) {
+      initial.set(field,value(field));field.addEventListener('input',update);field.addEventListener('change',update);
+    }
+    return {state,update};
+  }
+  function itemHeading(tag,title,state) {
+    const row=element('div',undefined,'turn-heading');row.append(element(tag,title),state);return row;
+  }
+  function changes() {
+    return [...content.querySelectorAll('input,textarea')]
+      .filter(field=>initial.has(field)&&initial.get(field)!==value(field))
+      .map(field=>[field,value(field)]);
+  }
+  let deciding=false,queueing=false;
+  async function requestClose() {
+    if(!valid()||deciding)return false;
+    const before=changes();
+    if(queueing||(busy&&before.length)) {
+      message('Wait until the item finishes saving before leaving.',true);return false;
+    }
+    if(!before.length)return true;
+    deciding=true;
+    try {
+      const approved=await host.ui.confirm('Discard unsaved changes to this item?',{
+        title:'Unsaved item',cancelLabel:'Keep editing',confirmLabel:'Discard changes',danger:true,signal:host.signal
+      });
+      if(approved!==true||!valid())return false;
+      const after=changes();
+      return after.length===before.length&&before.every(([field,v],i)=>after[i][0]===field&&after[i][1]===v);
+    } finally {deciding=false;}
+  }
+  function beforeUnload(event) {
+    if(valid()&&(queueing||changes().length)){event.preventDefault();event.returnValue='';}
+  }
   async function run(fn) {
-    if (!valid() || busy) return;
+    if (!valid() || busy || deciding) return;
     busy = true; content.inert = true;
     try { await fn(); }
     catch(err) { message(err.message || 'This action could not finish.',true); }
     finally { busy = false; content.inert = false; }
   }
-  function button(text,fn,primary=false) {
+  function button(text,fn,primary=false,leaving=false) {
     const b = element('button',text,primary?'turn-primary':''); b.type='button';
-    b.addEventListener('click',()=>run(fn)); return b;
+    b.addEventListener('click',async()=>{
+      if(leaving&&(busy||!await requestClose()||!root.contains(b)))return;
+      await run(fn);
+    }); return b;
   }
+  const navigation=(text,fn)=>button(text,fn,false,true);
   function controls(...children) {
     const el = element('div',undefined,'turn-controls'); el.append(...children); return el;
   }
@@ -71,8 +122,8 @@ export function mount(host) {
   const cleaning=cleaningView({content,element,block,controls,field,select,textField,button,message,request,refresh,open});
   const restoration=restorationView({content,element,block,controls,field,select,textField,button,message,request,
     back:async()=>{message('');await refresh();}});
-  page.prepend(controls(button('Move-in condition',async()=>{message('');await moveIn.list();}),
-    button('Restoration',async()=>{message('');await restoration.list();})));
+  page.prepend(controls(navigation('Move-in condition',async()=>{message('');await moveIn.list();}),
+    navigation('Restoration',async()=>{message('');await restoration.list();})));
   async function open(id) {
     const result = await request('open',{assignment:id});
     if (!valid()) return;
@@ -100,7 +151,8 @@ export function mount(host) {
     for(const handoff of handoffs) content.append(handoffCard(handoff));
     if(choices.length) content.append(controls(button('Set up a turnover',setup,true),
       button('Set up contract cleaning',()=>cleaning.setup(choices,renderList))));
-    if(!list.length&&!choices.length&&!handoffs.length&&!outbox.length)content.append(element('p','No assigned turnovers.'));
+    if(!list.length&&!choices.length&&!handoffs.length&&!outbox.length)content.append(element('p','No assigned turnovers.'),
+      element('p','Expecting a visit? Ask your manager to check your Field Service assignment and link the unit or cleaning contract in Turnover. Then choose Refresh.'));
     queuedControls();
     content.append(button('Refresh',refreshAction));
   }
@@ -142,6 +194,7 @@ export function mount(host) {
   async function send(row,checkReceipt=false) {
     if(row.subject!==subject)throw Error('Sign in as the assigned worker.');
     message('Submitting photo…');
+    const mismatch=Error('The photo receipt does not match your original. Check the report with your manager before retrying.');
     try {
       // A disconnected phone may have missed an acknowledgement for an accepted original.
       let accepted;
@@ -152,7 +205,7 @@ export function mount(host) {
           const digest=await crypto.subtle.digest('SHA-256',await row.blob.arrayBuffer());
           const hex=Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
           if(accepted.digest!==hex||accepted.item!==row.command.item||accepted.kind!==row.command.kind)
-            throw Error('Original photo does not match its receipt.');
+            throw mismatch;
         }
       }
       if(!accepted) {
@@ -160,7 +213,9 @@ export function mount(host) {
         await request('change',{assignment:row.assignment,requestId:row.id,expected:row.expected,command:row.command,data});
       }
     } catch(err) {
-      message('Queued on this phone. '+(err.status===409?'The report changed. Refresh and review this item before retrying.':'Retry when connected.'),true);
+      if(err===mismatch)message('Queued on this phone. '+mismatch.message,true);
+      else if(err.status===409)message('Queued on this phone. The report changed. Refresh and review this item before retrying.',true);
+      else message(reconnect,true);
       outbox=await pending(subject);if(report)renderReport();else renderList();
       if(err.status===409&&report?.id===row.assignment) {
         const reconcile=button('Retry against latest report',async()=>{
@@ -182,7 +237,8 @@ export function mount(host) {
     const b=element('button',label,'turn-primary');b.type='button';
     let selected;
     b.addEventListener('click',()=>{
-      if(busy||!valid())return;
+      if(busy||deciding||!valid())return;
+      if(kind==='after'&&changes().length){message('Finish the new item or refresh to discard it before taking an after photo.',true);return;}
       try{selected=context();picker.click();}catch(err){message(err.message,true);}
     });
     picker.addEventListener('change',()=>{
@@ -192,7 +248,9 @@ export function mount(host) {
         const row={id:crypto.randomUUID(),subject,assignment:report.id,expected:report.revision,blob,
           destination:unitName(report.unit),room:selected.room,
           command:{action:'photo',item:selected.item,kind,mime:blob.type,...(selected.create?{room:selected.room,note:selected.note}:{})}};
-        await enqueue(row);outbox=await pending(subject);message('Queued on this phone.');renderReport();await send(row);
+        queueing=true;
+        try {await enqueue(row);} finally {queueing=false;}
+        outbox=await pending(subject);message('Queued on this phone.');renderReport();await send(row);
       });
     });
     area.append(b,picker);return area;
@@ -211,13 +269,14 @@ export function mount(host) {
     const group=element('div',undefined,'turn-controls');
     const roomInput=textField(draftRoom,80,false);roomInput.placeholder='Room name';
     const note=textField();note.placeholder='Describe the condition';
+    const draft=trackItem(roomInput,note);
     const sync=()=>{for(const b of group.children)b.dataset.selected=String(b.textContent===draftRoom);};
     for(const name of rooms) {
-      const b=element('button',name);b.type='button';b.addEventListener('click',()=>{draftRoom=name;roomInput.value=name;sync();});group.append(b);
+      const b=element('button',name);b.type='button';b.addEventListener('click',()=>{draftRoom=name;roomInput.value=name;sync();draft.update();});group.append(b);
     }
     roomInput.addEventListener('input',()=>{draftRoom=roomInput.value.trim();sync();});sync();
     function current(){const room=roomInput.value.trim();if(!room)throw Error('Choose a room first.');return {room,note:note.value.trim(),item:crypto.randomUUID(),create:true};}
-    return block(element('h2','Record an item'),group,field('Room',roomInput),field('Condition or issue',note),
+    return block(itemHeading('h2','Record an item',draft.state),group,field('Room',roomInput),field('Condition or issue',note),
       controls(camera('before',current),button('Add open issue',async()=>{
         const it=current();if(!it.note)throw Error('Describe the issue first.');
         await change({action:'issue',item:it.item,room:it.room,note:it.note});message('Open issue saved.');
@@ -225,22 +284,47 @@ export function mount(host) {
   }
 
   function editItem(it) {
+    message('');
     const room=textField(it.room,80,false),note=textField(it.note),completion=textField(it.completion);
     const closed=element('input');closed.type='checkbox';closed.checked=it.closed;
+    const draft=trackItem(room,note,completion,closed);
     const check=field('Work complete',closed);check.className='turn-check';check.prepend(closed);
-    content.replaceChildren(block(element('h1','Edit item'),element('p',unitName(report.unit)),field('Room',room),
+    content.replaceChildren(block(itemHeading('h1','Edit item',draft.state),element('p',unitName(report.unit)),field('Room',room),
       field('Condition or issue',note),field('Completion note',completion),check,controls(
         button('Save item',async()=>{
           if(!room.value.trim()||(closed.checked&&!completion.value.trim()))throw Error('Enter a room and a completion note for completed work.');
           await change({action:'edit',item:it.id,room:room.value.trim(),note:note.value.trim(),completion:completion.value.trim(),closed:closed.checked});
           message('Item updated.');
-        },true),button('Cancel',renderReport))));
+        },true),button('Cancel',()=>{message('');renderReport();}))));
   }
-  async function showPhoto(p,it,box) {
+  // The content is inert until the current action finishes.
+  function focusPhotoControl(control,area=control) {
+    requestAnimationFrame(()=>{
+      if(!valid()||busy||!content.contains(control))return;
+      area.scrollIntoView({block:'nearest',inline:'nearest'});
+      control.focus({preventScroll:true});
+    });
+  }
+  async function showPhoto(p,it,box,opener) {
     const source=await request('photo',{assignment:report.id,photo:p.id});
     const img=element('img',undefined,'turn-photo');img.src='data:'+source.mime+';base64,'+source.data;img.alt=p.kind+' photo · '+it.room;
-    await img.decode();box.replaceChildren(img,element('p',p.by+' · '+new Date(p.at).toLocaleString(),'turn-label'),
-      button('Close photo',()=>box.replaceChildren()));
+    await img.decode();
+    if(!valid()||!content.contains(box))return;
+    const area=element('div',undefined,'turn-photo-area');area.append(img);
+    area.setAttribute('role','region');area.setAttribute('aria-label','Photo area');
+    const close=button('Close photo',()=>{
+      box.classList.remove('turn-photo-open');box.replaceChildren();focusPhotoControl(opener);
+    });
+    const zoom=button('Full size',()=>{
+      const full=area.dataset.full!=='true';
+      area.dataset.full=String(full);area.tabIndex=full?0:-1;
+      zoom.textContent=full?'Fit photo':'Full size';
+      area.scrollTop=area.scrollLeft=0;
+      focusPhotoControl(full?area:zoom,box);
+    });
+    box.classList.add('turn-photo-open');
+    box.replaceChildren(controls(close,zoom),area,element('p',p.by+' · '+new Date(p.at).toLocaleString(),'turn-label'));
+    focusPhotoControl(close,box);
   }
   function returnItem(it,box) {
     const reason=textField('',1000);
@@ -335,8 +419,10 @@ export function mount(host) {
         await change({action:'cancel-revisit',item:it.id,visit:v.visit,reason});message('Contractor revisit cancelled.');
       })));
     }
-    for(const p of report.photos.filter(p=>p.item===it.id)) actions.append(button('View '+p.kind+' photo',()=>showPhoto(p,it,target)));
-    if(editable)actions.append(button('Edit item',()=>editItem(it)),camera('after',()=>({item:it.id,room:it.room})));
+    for(const p of report.photos.filter(p=>p.item===it.id)) {
+      const opener=button('View '+p.kind+' photo',()=>showPhoto(p,it,target,opener));actions.append(opener);
+    }
+    if(editable)actions.append(navigation('Edit item',()=>editItem(it)),camera('after',()=>({item:it.id,room:it.room})));
     if(report.role==='manager'&&report.stage==='review')actions.append(button('Return item',()=>returnItem(it,target)));
     if(report.role==='manager'&&report.stage==='returned'&&report.history.findLast(h=>h.action==='return')?.item===it.id&&
         !visits.some(v=>!v.completedAt&&!v.cancelledAt))actions.append(button('Assign contractor revisit',()=>chooseRevisit(it,target)));
@@ -376,8 +462,8 @@ export function mount(host) {
     const r=report,worker=r.role==='worker';
     const hasPending=outbox.some(q=>q.assignment===r.id);
     const editable=worker&&(r.stage==='draft'||r.stage==='returned'&&!r.cleaning)&&!hasPending;
-    const nav=controls(button('Refresh',refreshAction));
-    if(list.length+choices.length+handoffs.length>1)nav.append(button('All turnovers',async()=>{report=null;message('');await refresh(null);}));
+    const nav=controls(navigation('Refresh',refreshAction));
+    if(list.length+choices.length+handoffs.length>1)nav.append(navigation('All turnovers',async()=>{report=null;message('');await refresh(null);}));
     content.replaceChildren(block(element('h1',unitName(r.unit)),element('p',r.visit.title),element('p',stages[r.stage],'turn-status'),nav));
     const returned=r.history.filter(x=>x.action==='return').at(-1);
     if(r.stage==='returned'&&returned)content.append(block(element('h2','Correction requested','turn-return'),
@@ -385,7 +471,10 @@ export function mount(host) {
     queuedControls();
     if(editable)content.append(captureBlock());
     for(const it of r.items)content.append(itemCard(it,editable));
-    if(editable&&r.photos.length&&!r.revisits.some(v=>!v.completedAt&&!v.cancelledAt))content.append(button('Submit for review',async()=>{await change({action:'submit'});message('Sent to the manager.');},true));
+    if(editable&&r.photos.length&&!r.revisits.some(v=>!v.completedAt&&!v.cancelledAt))content.append(button('Submit for review',async()=>{
+      if(changes().length)throw Error('Finish the new item or refresh to discard it before submitting for review.');
+      await change({action:'submit'});message('Sent to the manager.');
+    },true));
     if(r.cleaning)content.append(cleaning.review(r));
     else if(!worker){
       if(r.stage==='review')content.append(button('Approve report',async()=>{await change({action:'approve'});message('Report approved.');},true));
@@ -394,8 +483,21 @@ export function mount(host) {
       content.append(managerLeasing(r));
     }
   }
-  const online=()=>{if(valid()&&outbox.length)message('Back online. Retry your queued photo.');};
+  const online=()=>{
+    if(valid()&&outbox.length&&(status.getAttribute('role')!=='alert'||status.textContent===reconnect))
+      message('Back online. Retry your queued photo.');
+  };
   window.addEventListener('online',online);
-  const ready=run(async()=>{await refresh();if(valid()&&status.textContent.startsWith('Opening'))message('');});
-  return {element:root,ready,dispose(){dead=true;window.removeEventListener('online',online);content.replaceChildren();}};
+  window.addEventListener('beforeunload',beforeUnload);
+  const ready=run(async()=>{
+    try {await refresh();}
+    catch(err){
+      if(valid()&&!content.childElementCount)content.append(element('h1','Turnovers'),button('Retry',refreshAction,true));
+      throw err;
+    }
+    if(valid()&&status.textContent.startsWith('Opening'))message('');
+  });
+  return {element:root,ready,requestClose,dispose(){
+    dead=true;window.removeEventListener('online',online);window.removeEventListener('beforeunload',beforeUnload);content.replaceChildren();
+  }};
 }

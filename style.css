@@ -13,3 +13,9 @@
 .turnover img.turn-photo{max-width:100%;max-height:58vh;object-fit:contain;justify-self:start;background:#eef1ef}
 .turnover .turn-check{display:flex;align-items:center;min-height:44px}.turnover .turn-check input{width:20px;height:20px}
 @media(max-width:500px){.turnover .turn-scroll{padding:8px}.turnover .turn-page{gap:8px}.turnover .turn-block,.turnover .turn-item{padding:11px}.turnover .turn-controls{gap:5px}}
+.turnover .turn-draft{font-weight:650;color:#714310}.turnover .turn-draft:empty{display:none}
+.turnover .turn-photo-open{width:100%;min-width:0}
+.turnover .turn-photo-area{min-width:0;max-height:55vh;overflow:auto;contain:inline-size;background:#eef1ef}
+.turnover .turn-photo-area:focus-visible{outline:3px solid #397fc1;outline-offset:2px}
+.turnover .turn-photo-area img{display:block;margin:0 auto;max-width:100%;max-height:55vh}
+.turnover .turn-photo-area[data-full=true] img{max-width:none;max-height:none}
